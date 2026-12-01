@@ -38,6 +38,7 @@ export * from './skills.js';
 export * from './sqlite.js';
 export * from './confine.js';
 export * from './user-skills.js';
+export * from './skill-github-import.js';
 export * from './skill-history.js';
 export * from './file-checkpoints.js';
 export * from './skill-assertions.js';

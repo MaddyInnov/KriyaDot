@@ -18,7 +18,8 @@
 //   GET    /:id/next-runs?n=5       → upcoming scheduled run times
 //   POST   /:id/schedule/enable     → enable the schedule
 //   POST   /:id/schedule/disable    → disable the schedule
-//   POST   /:id/triggers            → create webhook trigger → { trigger incl. secret (shown once) }
+//   POST   /:id/triggers            → create webhook trigger { payloadFilter? } → { trigger incl. secret (shown once) }
+//   PATCH  /:id/triggers/:triggerId → { payloadFilter?|null, enabled? } (D1)
 //   GET    /:id/triggers            → list triggers (secrets redacted)
 //   DELETE /:id/triggers/:triggerId → revoke trigger
 //
@@ -43,6 +44,12 @@ import {
   type RoutineSchedule,
 } from './routine-schedules.js';
 import type { LimitResetResumeStore } from './limit-reset-resumes.js';
+import {
+  parseWebhookPayloadFilter,
+  serializeWebhookPayloadFilter,
+  validateWebhookPayloadFilter,
+  type WebhookPayloadFilter,
+} from './webhook-payload-filter.js';
 import { composioCallerOf } from './composio.js';
 import { readAccountCache } from './composio-accounts.js';
 import { validateReporting } from './placement.js';
@@ -111,6 +118,12 @@ export interface RoutineWebhookTrigger {
   secret: string;
   enabled: boolean;
   createdAt: number;
+  /**
+   * D1 (OpenMausBot v0.1.155 delta): optional payload field filter. When
+   * set, a delivery whose JSON payload does not match is acknowledged
+   * without starting the routine. See webhook-payload-filter.ts.
+   */
+  payloadFilter?: import('./webhook-payload-filter.js').WebhookPayloadFilter;
 }
 
 /** Trigger as exposed over the API: the secret is never listed. */
@@ -141,6 +154,7 @@ interface TriggerRow {
   secret: string;
   enabled: number;
   created_at: number;
+  payload_filter: string | null;
 }
 
 function rowToRoutine(r: RoutineRow): BotRoutine {
@@ -183,12 +197,14 @@ function rowToRoutine(r: RoutineRow): BotRoutine {
 }
 
 function rowToTrigger(r: TriggerRow): RoutineWebhookTrigger {
+  const payloadFilter = parseWebhookPayloadFilter(r.payload_filter);
   return {
     id: r.id,
     routineId: r.routine_id,
     secret: r.secret,
     enabled: r.enabled === 1,
     createdAt: r.created_at,
+    ...(payloadFilter ? { payloadFilter } : {}),
   };
 }
 
@@ -224,6 +240,11 @@ function openDb(dataDir: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_routine_triggers_routine ON routine_webhook_triggers(routine_id);
   `);
+  // Migration (D1): optional payload field filter on webhook triggers.
+  const triggerCols = db.prepare('PRAGMA table_info(routine_webhook_triggers)').all() as unknown as Array<{ name: string }>;
+  if (!triggerCols.some((c) => c.name === 'payload_filter')) {
+    db.exec('ALTER TABLE routine_webhook_triggers ADD COLUMN payload_filter TEXT');
+  }
   // Migration: per-routine public webhook secret (Codync parity: every
   // routine has a public URL + key). Backfilled lazily on first use.
   const cols = db.prepare('PRAGMA table_info(bot_routines)').all() as unknown as Array<{ name: string }>;
@@ -612,7 +633,7 @@ export class RoutineWebhookTriggerStore {
    * stored; the returned object's `secret` is the PLAINTEXT, shown
    * exactly once — store it on the sender side.
    */
-  create(routineId: string): RoutineWebhookTrigger {
+  create(routineId: string, opts?: { payloadFilter?: WebhookPayloadFilter }): RoutineWebhookTrigger {
     const plaintext = randomBytes(32).toString('hex');
     const trigger: RoutineWebhookTrigger = {
       id: randomUUID(),
@@ -620,11 +641,28 @@ export class RoutineWebhookTriggerStore {
       secret: plaintext,
       enabled: true,
       createdAt: Date.now(),
+      ...(opts?.payloadFilter ? { payloadFilter: opts.payloadFilter } : {}),
     };
     this.db
-      .prepare('INSERT INTO routine_webhook_triggers (id, routine_id, secret, enabled, created_at) VALUES (?, ?, ?, 1, ?)')
-      .run(trigger.id, trigger.routineId, hashLegacySecret(plaintext), trigger.createdAt);
+      .prepare(
+        'INSERT INTO routine_webhook_triggers (id, routine_id, secret, enabled, created_at, payload_filter) VALUES (?, ?, ?, 1, ?, ?)',
+      )
+      .run(
+        trigger.id,
+        trigger.routineId,
+        hashLegacySecret(plaintext),
+        trigger.createdAt,
+        serializeWebhookPayloadFilter(opts?.payloadFilter) ?? null,
+      );
     return trigger;
+  }
+
+  /** Set or clear (null) a trigger's payload filter (D1). */
+  setPayloadFilter(id: string, filter: WebhookPayloadFilter | null): RoutineWebhookTrigger | undefined {
+    this.db
+      .prepare('UPDATE routine_webhook_triggers SET payload_filter = ? WHERE id = ?')
+      .run(filter ? serializeWebhookPayloadFilter(filter) ?? null : null, id);
+    return this.get(id);
   }
 
   /**
@@ -1216,10 +1254,53 @@ export function registerRoutineRoutes(
   router.post('/:id/triggers', (req: Request, res: Response) => {
     const routine = requireRoutine(res, req.params.id);
     if (!routine) return;
+    // D1: an optional payloadFilter is validated strictly here so a bad
+    // filter fails at configuration time, never silently at delivery.
+    let payloadFilter: WebhookPayloadFilter | undefined;
+    const rawFilter = (req.body as { payloadFilter?: unknown } | undefined)?.payloadFilter;
+    if (rawFilter !== undefined) {
+      try {
+        payloadFilter = validateWebhookPayloadFilter(rawFilter);
+      } catch (err) {
+        res.status(400).json(errorBody(err instanceof Error ? err.message : 'invalid payloadFilter'));
+        return;
+      }
+    }
     // The trigger's `secret` here is the plaintext, shown once (A-1:
     // only its hash is stored).
-    const trigger = triggerStore.create(routine.id);
+    const trigger = triggerStore.create(routine.id, { payloadFilter });
     res.status(201).json({ ok: true, trigger });
+  });
+
+  router.patch('/:id/triggers/:triggerId', (req: Request, res: Response) => {
+    const routine = requireRoutine(res, req.params.id);
+    if (!routine) return;
+    const triggerId = req.params.triggerId;
+    if (!validId(triggerId)) {
+      res.status(400).json(errorBody('Invalid trigger id'));
+      return;
+    }
+    const existing = triggerStore.get(triggerId);
+    if (!existing || existing.routineId !== routine.id) {
+      res.status(404).json(errorBody(`Unknown trigger "${triggerId}" for this routine`));
+      return;
+    }
+    const body = (req.body ?? {}) as { payloadFilter?: unknown; enabled?: unknown };
+    let next = existing;
+    if (body.payloadFilter !== undefined) {
+      let filter: WebhookPayloadFilter | undefined;
+      try {
+        filter = validateWebhookPayloadFilter(body.payloadFilter);
+      } catch (err) {
+        res.status(400).json(errorBody(err instanceof Error ? err.message : 'invalid payloadFilter'));
+        return;
+      }
+      next = triggerStore.setPayloadFilter(triggerId, filter ?? null) ?? next;
+    }
+    if (typeof body.enabled === 'boolean') {
+      next = triggerStore.setEnabled(triggerId, body.enabled) ?? next;
+    }
+    res.json({ ok: true, trigger: publicTrigger(next) });
   });
 
   router.post('/:id/triggers/:triggerId/rotate', (req: Request, res: Response) => {

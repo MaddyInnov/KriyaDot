@@ -45,6 +45,7 @@ import { registerPublishGateRoutes } from './publish-gate.js';
 import { registerStoreRoutes } from './store-routes.js';
 import { registerMcpAppRoutes } from './mcp-apps-routes.js';
 import { PAUSED_MESSAGE, type PauseRegistry } from './system-pause.js';
+import { BOT_PAUSED_MESSAGE } from './bot-pause.js';
 import type { RunHealthStore } from '@mvp/run-health';
 import type { AppConfig } from './config.js';
 import type { GovernanceAdapter } from './governance-adapter.js';
@@ -350,6 +351,12 @@ export interface RouteDeps {
    * route refuses new turns while paused. Optional in tests.
    */
   pauseRegistry?: PauseRegistry;
+  /**
+   * Per-bot pause registry (D3). Created by index.ts; when set, the chat
+   * route refuses new turns for a paused bot (other bots unaffected).
+   * Optional in tests.
+   */
+  botPauseRegistry?: import('./bot-pause.js').BotPauseRegistry;
   /**
    * Cloud-only placement gate (front-door Part 5): returns true when the
    * bot must NOT execute on this instance (placement 'cloud-only' and
@@ -1756,6 +1763,12 @@ export function createRouter(deps: RouteDeps): express.Router {
     // no turn runs, nothing is queued).
     if (deps.pauseRegistry?.isPaused()) {
       sseReply(`⏸ ${PAUSED_MESSAGE}`);
+      return;
+    }
+
+    // D3 per-bot pause: same refusal shape, scoped to this bot only.
+    if (deps.botPauseRegistry?.isPaused(bot.id)) {
+      sseReply(`⏸ ${BOT_PAUSED_MESSAGE}`);
       return;
     }
 

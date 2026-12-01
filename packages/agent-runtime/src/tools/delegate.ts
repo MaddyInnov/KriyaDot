@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 import type { ToolContext, ToolDefinition } from '../types.js';
 import { MAX_SUBAGENT_DEPTH, spawnSubagent } from '../subagents.js';
 import type { SubagentAuditFn, SubagentSpawnFn } from '../subagents.js';
@@ -13,6 +15,72 @@ import { AcpClient, acpOptionsFromBot } from '../acp.js';
 import type { BotConfig } from '../types.js';
 import type { DelegationDecisionEvent } from '../routing-decisions.js';
 import { applyEvidenceOnlyReturn, frameEvidenceResult, resolveDelegateReturnMode } from '../delegation-safety.js';
+
+/**
+ * D2 (OpenMausBot v0.1.161 delta: "Bots can pass files to each other"):
+ * resolve the `files` argument of a delegate call into an attachment
+ * block appended to the child's task.
+ *
+ * Confinement: entries must be RELATIVE paths that resolve inside the
+ * workspace — absolute paths and `..` escapes are refused, and a missing
+ * or non-file entry fails the whole call loudly (a hand-off with a
+ * missing attachment must not silently degrade to a text-only brief).
+ * Small text files (≤ 32 KiB, no NUL bytes) are inlined so the child
+ * sees their content even when it runs in an isolated worktree or via
+ * ACP; anything else is passed by workspace-relative path + size, which
+ * the child can read with its own file tools in the shared workspace.
+ */
+export const DELEGATE_MAX_FILES = 5;
+export const DELEGATE_INLINE_MAX_BYTES = 32 * 1024;
+
+export function composeDelegateAttachments(
+  files: unknown,
+  workspaceDir: string | undefined,
+): { block: string; count: number } | undefined {
+  if (files === undefined || files === null) return undefined;
+  if (!Array.isArray(files) || files.some((f) => typeof f !== 'string' || !f.trim())) {
+    throw new Error('delegate: "files" must be an array of workspace-relative file paths');
+  }
+  if (files.length === 0) return undefined;
+  if (files.length > DELEGATE_MAX_FILES) {
+    throw new Error(`delegate: at most ${DELEGATE_MAX_FILES} files may be attached to one hand-off`);
+  }
+  if (!workspaceDir) {
+    throw new Error('delegate: attaching files needs a workspace (the host did not provide workspaceDir)');
+  }
+  const root = normalize(workspaceDir);
+  const parts: string[] = ['', '---', 'ATTACHED FILES (handed over by the delegating bot):'];
+  for (const entry of files as string[]) {
+    const rel = entry.trim();
+    if (isAbsolute(rel)) {
+      throw new Error(`delegate: file "${rel}" must be a workspace-relative path`);
+    }
+    const abs = normalize(join(root, rel));
+    const back = relative(root, abs);
+    if (back.startsWith(`..${sep}`) || back === '..' || isAbsolute(back)) {
+      throw new Error(`delegate: file "${rel}" escapes the workspace`);
+    }
+    let size: number;
+    try {
+      const st = statSync(abs);
+      if (!st.isFile()) throw new Error('not a file');
+      size = st.size;
+    } catch {
+      throw new Error(`delegate: attached file "${rel}" does not exist in the workspace`);
+    }
+    let inlined: string | undefined;
+    if (size <= DELEGATE_INLINE_MAX_BYTES) {
+      const buf = readFileSync(abs);
+      if (!buf.includes(0)) inlined = buf.toString('utf8');
+    }
+    if (inlined !== undefined) {
+      parts.push('', `### ${rel} (${size} bytes, content inlined)`, '```', inlined, '```');
+    } else {
+      parts.push('', `### ${rel} (${size} bytes — read it from the workspace at this relative path)`);
+    }
+  }
+  return { block: parts.join('\n'), count: files.length };
+}
 
 export interface CreateDelegateToolsOptions {
   /**
@@ -148,6 +216,15 @@ export function createDelegateTools(opts: CreateDelegateToolsOptions): ToolDefin
             'Optional bot id the subtask runs as (AgentTeams: coordinator assigns a step to a member bot). ' +
             'Validated against known bots by the host; defaults to your own bot id.',
         },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional workspace-relative file paths to hand over with the task (max 5). ' +
+            'Small text files are inlined into the child\'s brief; larger or binary files are ' +
+            'passed by path for the child to read from the workspace. Paths must stay inside ' +
+            'the workspace; a missing file fails the call.',
+        },
         via: {
           type: 'string',
           enum: ['subagent', 'acp'],
@@ -164,6 +241,10 @@ export function createDelegateTools(opts: CreateDelegateToolsOptions): ToolDefin
       if (!task) {
         throw new Error('delegate: "task" must be a non-empty string');
       }
+      // D2: file hand-off — attachments are composed ONCE here so both
+      // routes (subagent + ACP) hand over the same brief.
+      const attachments = composeDelegateAttachments(args.files, opts.workspaceDir);
+      const taskWithFiles = attachments ? task + attachments.block : task;
       // Optional member-bot override (AgentTeams): the coordinator assigns a
       // step to a specific member bot. Validated by the host spawn function
       // against known bots; falls back to the caller's bot.
@@ -190,7 +271,7 @@ export function createDelegateTools(opts: CreateDelegateToolsOptions): ToolDefin
         const client = new AcpClient({ ...acpOpts, cwd: opts.workspaceDir ?? process.cwd() });
         try {
           await client.connect();
-          const text = await client.prompt(task);
+          const text = await client.prompt(taskWithFiles);
           recordDecision({ delegatingBotId: ctx.botId, targetBotId: botId, via: 'acp', outcome: 'success', task });
           // The runtime tags every tool result untrusted; the ACP agent's
           // output is additionally labeled so the parent model knows its
@@ -264,7 +345,7 @@ export function createDelegateTools(opts: CreateDelegateToolsOptions): ToolDefin
         requested: args.returnMode,
         botDefault: opts.getBotConfig?.(ctx.botId)?.policy?.delegationReturnMode,
       });
-      const spawnTask = returnMode === 'evidence' ? applyEvidenceOnlyReturn(task) : task;
+      const spawnTask = returnMode === 'evidence' ? applyEvidenceOnlyReturn(taskWithFiles) : taskWithFiles;
       // Evidence-mode results are framed for the parent: the block is
       // evidence to judge, not a conclusion to adopt — and a
       // NO EVIDENCE FOUND / insufficient-evidence outcome must surface

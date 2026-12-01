@@ -177,6 +177,51 @@ export function createSkillStoreRouter(deps: SkillStoreRouterDeps): Router {
     }
   });
 
+  // ---- Import from GitHub (D4) ----------------------------------------------
+  // POST /skills/import-github { url, scope? } → installs the SKILL.md at
+  // that github.com folder through the store (starts disabled, source
+  // 'imported', H3 history + H4 assertions carried). Network access is
+  // the route's one job; the importer itself is fetch-injectable.
+  router.post('/import-github', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    try {
+      const url = body['url'];
+      if (typeof url !== 'string' || !url.trim()) {
+        res.status(400).json(errorBody('import-github requires a "url" string'));
+        return;
+      }
+      const scope = body['scope'] !== undefined ? parseSkillScope(body['scope']) : undefined;
+      const { importSkillFromGitHub } = await import('@mvp/agent-runtime');
+      const result = await importSkillFromGitHub({
+        url,
+        store,
+        ...(scope ? { scope } : {}),
+        ...(typeof body['token'] === 'string' && body['token'] ? { token: body['token'] as string } : {}),
+      });
+      audit('skill.imported', {
+        actor: actorOf(req),
+        detail: { name: result.record.name, sourceUrl: result.sourceUrl, skillPath: result.skillPath },
+      });
+      res.status(201).json({
+        ok: true,
+        skill: serialize(result.record),
+        sourceUrl: result.sourceUrl,
+        skillPath: result.skillPath,
+        skippedFiles: result.skippedFiles,
+        warnings: result.warnings,
+      });
+    } catch (err) {
+      // Importer errors are client-shaped (bad URL, no SKILL.md, repo too
+      // large) and all carry the "skill import:" prefix — surface as 400;
+      // store errors keep their mapped statuses.
+      if (err instanceof Error && err.message.startsWith('skill import:')) {
+        res.status(400).json(errorBody(err.message));
+        return;
+      }
+      mapStoreError(err, res, 'import skill from GitHub');
+    }
+  });
+
   // ---- Create (manual authoring) --------------------------------------------
   router.post('/', (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;

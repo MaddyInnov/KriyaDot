@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Routine run lifecycle (OpenMausBot parity P0 #7): run records, statuses,
-// missed-run catch-up, boot reconciliation, failure-streak auto-pause,
+// missed-run catch-up, boot reconciliation, failure-streak backoff (D5 —
+// was auto-pause before the OpenMausBot v0.1.161 delta),
 // manual controls (run-now / cancel / retry), and the run-history API.
 // The agent runtime is always mocked — zero paid API usage.
 
@@ -341,7 +342,7 @@ describe('RoutineScheduler run lifecycle', () => {
     expect(runStore.getStreak(routine.id).consecutiveFailures).toBe(1);
   });
 
-  it('auto-pauses the schedule after failureStreakLimit consecutive failures', async () => {
+  it('D5: enters failure backoff (NOT auto-pause) after failureStreakLimit consecutive failures', async () => {
     const { runtime } = fakeRuntime({ failWith: 'always' });
     const { sched, fires, paused } = schedulerWith(runtime);
     const routine = addCronRoutine(store, '* * * * *', { failureStreakLimit: 2 });
@@ -351,9 +352,32 @@ describe('RoutineScheduler run lifecycle', () => {
     store.setLastFiredAt(routine.id, Date.UTC(2026, 9, 16, 12, 1, 30));
     await sched.tick(Date.UTC(2026, 9, 16, 12, 2, 30));
     await vi.waitFor(() => expect(fires).toHaveLength(2));
+    // The legacy notification hook fires ONCE when backoff engages
+    // (fallback when onScheduleBackoff is not wired)...
     expect(paused).toHaveLength(1);
     expect(paused[0]).toMatchObject({ id: routine.id, streak: 2 });
-    expect(store.get(routine.id)?.schedule?.enabled).toBe(false);
+    // ...but the schedule is NOT switched off (the D5 behaviour change).
+    expect(store.get(routine.id)?.schedule?.enabled).toBe(true);
+
+    // While in backoff (1h at the limit), the next occurrence is HELD:
+    // no turn runs and the skip is a missed run record with the reason.
+    const turnsBefore = fires.length;
+    store.setLastFiredAt(routine.id, Date.UTC(2026, 9, 16, 12, 2, 30));
+    await sched.tick(Date.UTC(2026, 9, 16, 12, 3, 30));
+    expect(fires).toHaveLength(turnsBefore);
+    const held = runStore.listByRoutine(routine.id).filter((r) => r.status === 'missed');
+    expect(held.some((r) => (r.error ?? '').includes('failure backoff'))).toBe(true);
+    // Notification does not repeat while the same backoff continues.
+    expect(paused).toHaveLength(1);
+  });
+
+  it('D5: failureBackoffMs is 1h at the limit, doubling to a 4h cap', async () => {
+    const { failureBackoffMs } = await import('../src/routine-schedules.js');
+    const H = 60 * 60 * 1000;
+    expect(failureBackoffMs(3, 3)).toBe(H);
+    expect(failureBackoffMs(4, 3)).toBe(2 * H);
+    expect(failureBackoffMs(5, 3)).toBe(4 * H);
+    expect(failureBackoffMs(9, 3)).toBe(4 * H);
   });
 
   it('reconcileMissedRuns marks downtime occurrences as missed', async () => {

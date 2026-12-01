@@ -59,6 +59,7 @@ import {
 } from './loopback-auth.js';
 import { GovernanceAdapter } from './governance-adapter.js';
 import { PauseRegistry, pauseGate, registerSystemPauseRoutes } from './system-pause.js';
+import { BotPauseRegistry, botPauseGate, registerBotPauseRoutes } from './bot-pause.js';
 import { createHubPhoneActionDispatcher, phoneActionPolicyRules, registerPhoneActionTools } from './phone-actions.js';
 import { phoneDataPolicyRules, registerPhoneDataTools } from './phone-data-tools.js';
 import { phonePackagedPolicyRules, registerPhonePackagedTools } from './phone-packaged.js';
@@ -618,6 +619,10 @@ async function boot(): Promise<void> {
   // schedulers/pollers and the phone-action tools.
   const pauseRegistry = new PauseRegistry(config.dataDir);
   const isPaused = pauseGate(pauseRegistry);
+  // Per-bot pause (D3): persisted per-bot registry — chat refusal,
+  // scheduler holds and live-turn aborts for one bot at a time.
+  const botPauseRegistry = new BotPauseRegistry(config.dataDir);
+  const isBotPaused = botPauseGate(botPauseRegistry);
   if (pauseRegistry.isPaused()) {
     console.log('[system] KriyaDot is PAUSED (persisted) — new work is on hold until resumed');
   }
@@ -2379,6 +2384,10 @@ async function boot(): Promise<void> {
   let notifyRoutinePaused:
     | ((routine: import('./bot-routines.js').BotRoutine, streak: number) => void)
     | undefined;
+  // D5: failure-backoff notification holder (assigned with the others below).
+  let notifyRoutineBackoff:
+    | ((routine: import('./bot-routines.js').BotRoutine, streak: number, backoffUntil: number) => void)
+    | undefined;
   const { RoutineScheduler } = await import('./routine-schedules.js');
   const { renderRoutinePrompt } = await import('./webhooks.js');
   // Resource guard (B3): platform-neutral pressure guard — samples RSS /
@@ -2404,6 +2413,11 @@ async function boot(): Promise<void> {
     getBots: () => seed.bots,
     renderPrompt: renderRoutinePrompt,
     onScheduleAutoPaused: (routine, streak) => notifyRoutinePaused?.(routine, streak),
+    // D5: failure backoff replaces auto-pause — same notification holder,
+    // corrected copy (the schedule slows down; it is NOT switched off).
+    onScheduleBackoff: (routine, streak, backoffUntil) => notifyRoutineBackoff?.(routine, streak, backoffUntil),
+    // Per-bot pause (D3): a paused bot's scheduled fires are held.
+    isBotPaused,
     // Executor gate (Part 5): this server fires a routine only when its
     // anchor matches this server's role ('cloud' instance vs local).
     shouldExecute: (routine) => shouldExecuteForRole(routine.anchor, frontdoorRole),
@@ -2938,6 +2952,36 @@ async function boot(): Promise<void> {
         botName: bot?.name ?? routine.botId,
         title: `${routine.name} — paused after failures`,
         body: `Routine "${routine.name}" failed ${streak} times in a row and its schedule was paused. Open KriyaDot to investigate.`,
+      })
+      .catch(() => {});
+  };
+  // D5: failure backoff (OpenMausBot v0.1.161 delta) — the schedule is NOT
+  // paused; it slows down (hourly, then up to every four hours) and keeps
+  // trying. Same task + push surfaces as the old auto-pause notice, with
+  // copy that says what actually happens now.
+  notifyRoutineBackoff = (routine, streak, backoffUntil) => {
+    const untilIso = new Date(backoffUntil).toISOString();
+    try {
+      createTask({
+        title: `Routine slowed by failures (not paused): ${routine.name}`,
+        notes:
+          `Routine "${routine.name}" failed ${streak} times in a row, so its schedule entered failure backoff: ` +
+          `it keeps running at lengthening intervals (next try after ${untilIso}) instead of switching off. ` +
+          `Held occurrences appear as missed runs in the history. Check the run history for the errors and fix the cause; ` +
+          `a successful run clears the backoff.`,
+        dueAt: null,
+      });
+    } catch (err) {
+      console.error('[tasks] failed to record routine backoff:', err instanceof Error ? err.message : err);
+    }
+    const bot = (seed.bots as Array<{ id: string; name: string }>).find((b) => b.id === routine.botId);
+    void pushService
+      .notify({
+        kind: 'failed',
+        botId: routine.botId,
+        botName: bot?.name ?? routine.botId,
+        title: `${routine.name} — slowed after failures`,
+        body: `Routine "${routine.name}" failed ${streak} times in a row and slowed down (failure backoff, next try after ${untilIso}). It has NOT been paused. Open KriyaDot to investigate.`,
       })
       .catch(() => {});
   };
@@ -3781,6 +3825,8 @@ async function boot(): Promise<void> {
       phone: { store: phoneStore, hub: phoneHub, adb: phoneAdb },
       // Global pause (W14d): the chat route refuses new turns while paused.
       pauseRegistry,
+      // Per-bot pause (D3): the chat route refuses turns for a paused bot.
+      botPauseRegistry,
       // PUR-6: lazy BR-9 takeover manager for purchase takeover.
       browserTakeoverHolder,
       briefingSignalsSource:
@@ -5072,6 +5118,28 @@ async function boot(): Promise<void> {
       audit: (action, fields) => governance.audit(action, fields),
     });
     app.use('/api', systemRouter);
+  }
+  // Per-bot pause (D3): /api/bots/:id/pause|resume|pause-state +
+  // /api/bots-paused (audited). Pausing aborts the bot's live chat turns
+  // through the shared turn-abort registry.
+  {
+    const botPauseRouter = express.Router();
+    registerBotPauseRoutes(botPauseRouter, {
+      registry: botPauseRegistry,
+      getBot: (botId) => seed.bots.find((b) => b.id === botId),
+      abortBotTurns: (botId) => {
+        let aborted = 0;
+        for (const t of turnAbortRegistry.values()) {
+          if (t.botId === botId) {
+            t.controller.abort('bot paused by user');
+            aborted++;
+          }
+        }
+        return aborted;
+      },
+      audit: (action, fields) => governance.audit(action, fields),
+    });
+    app.use('/api', botPauseRouter);
   }
   // Notification triage (W14b): settings + needs-you inbox + digest.
   {

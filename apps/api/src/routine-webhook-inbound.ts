@@ -85,6 +85,13 @@ import { openDb as openSqliteDb } from '@mvp/agent-runtime';
 import type { BotRoutine, RoutineStore } from './bot-routines.js';
 import type { RoutineRunExecutor } from './routine-runs.js';
 import { renderRoutinePrompt } from './webhooks.js';
+import {
+  evaluateWebhookPayloadFilter,
+  parseWebhookPayloadFilter,
+  serializeWebhookPayloadFilter,
+  validateWebhookPayloadFilter,
+  type WebhookPayloadFilter,
+} from './webhook-payload-filter.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -203,6 +210,12 @@ export interface RoutineInboundTrigger {
   createdAt: number;
   rotatedAt: number | null;
   lastFiredAt: number | null;
+  /**
+   * D1 (OpenMausBot v0.1.155 delta): optional payload field filter. A
+   * delivery whose JSON payload does not match is acknowledged (202)
+   * without claiming a delivery row or starting the routine.
+   */
+  payloadFilter?: import('./webhook-payload-filter.js').WebhookPayloadFilter;
 }
 
 /** Trigger as exposed over the management API: no token, no hash, ever. */
@@ -217,6 +230,7 @@ interface TriggerRow {
   created_at: number;
   rotated_at: number | null;
   last_fired_at: number | null;
+  payload_filter: string | null;
 }
 
 export interface InboundDelivery {
@@ -249,6 +263,7 @@ export interface AuthJournalEntry {
 }
 
 function rowToTrigger(r: TriggerRow): RoutineInboundTrigger {
+  const payloadFilter = parseWebhookPayloadFilter(r.payload_filter);
   return {
     id: r.id,
     routineId: r.routine_id,
@@ -257,6 +272,7 @@ function rowToTrigger(r: TriggerRow): RoutineInboundTrigger {
     createdAt: r.created_at,
     rotatedAt: r.rotated_at,
     lastFiredAt: r.last_fired_at,
+    ...(payloadFilter ? { payloadFilter } : {}),
   };
 }
 
@@ -319,6 +335,11 @@ function openDb(dataDir: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS idx_inbound_journal_created ON routine_inbound_auth_journal(created_at);
   `);
+  // Migration (D1): optional payload field filter on inbound triggers.
+  const triggerCols = db.prepare('PRAGMA table_info(routine_inbound_triggers)').all() as unknown as Array<{ name: string }>;
+  if (!triggerCols.some((c) => c.name === 'payload_filter')) {
+    db.exec('ALTER TABLE routine_inbound_triggers ADD COLUMN payload_filter TEXT');
+  }
   return db;
 }
 
@@ -340,7 +361,10 @@ export class RoutineInboundWebhookStore {
   }
 
   /** Create a trigger. The plaintext token is returned ONCE, here only. */
-  create(routineId: string, opts?: { rateLimitPerHour?: number }): { trigger: RoutineInboundTrigger; token: string } {
+  create(
+    routineId: string,
+    opts?: { rateLimitPerHour?: number; payloadFilter?: WebhookPayloadFilter },
+  ): { trigger: RoutineInboundTrigger; token: string } {
     const token = generateInboundWebhookToken();
     const row: TriggerRow = {
       id: randomUUID(),
@@ -351,15 +375,24 @@ export class RoutineInboundWebhookStore {
       created_at: Date.now(),
       rotated_at: null,
       last_fired_at: null,
+      payload_filter: serializeWebhookPayloadFilter(opts?.payloadFilter) ?? null,
     };
     this.db
       .prepare(
         `INSERT INTO routine_inbound_triggers
-           (id, routine_id, token_hash, enabled, rate_limit_per_hour, created_at, rotated_at, last_fired_at)
-         VALUES (?, ?, ?, 1, ?, ?, NULL, NULL)`,
+           (id, routine_id, token_hash, enabled, rate_limit_per_hour, created_at, rotated_at, last_fired_at, payload_filter)
+         VALUES (?, ?, ?, 1, ?, ?, NULL, NULL, ?)`,
       )
-      .run(row.id, row.routine_id, row.token_hash, row.rate_limit_per_hour, row.created_at);
+      .run(row.id, row.routine_id, row.token_hash, row.rate_limit_per_hour, row.created_at, row.payload_filter);
     return { trigger: rowToTrigger(row), token };
+  }
+
+  /** Set or clear (null) a trigger's payload filter (D1). */
+  setPayloadFilter(id: string, filter: WebhookPayloadFilter | null): RoutineInboundTrigger | undefined {
+    this.db
+      .prepare('UPDATE routine_inbound_triggers SET payload_filter = ? WHERE id = ?')
+      .run(filter ? serializeWebhookPayloadFilter(filter) ?? null : null, id);
+    return this.get(id);
   }
 
   get(id: string): RoutineInboundTrigger | undefined {
@@ -710,6 +743,15 @@ export function createRoutineInboundWebhookRouter(opts: RoutineInboundWebhookRou
 
     const at = now();
     const summary = summarizePayload(body, bodyBytes);
+
+    // 5b. D1 payload field filter: evaluated only after authentication
+    // and body parse. A non-matching delivery is acknowledged (202) but
+    // claims no delivery row, consumes no rate limit and starts no run.
+    if (trigger.payloadFilter && !evaluateWebhookPayloadFilter(trigger.payloadFilter, body)) {
+      res.status(202).json({ ok: true, filtered: true });
+      return;
+    }
+
     const idempotencyKey =
       req.header('idempotency-key') || req.header('x-idempotency-key') || undefined;
 
@@ -880,9 +922,20 @@ export function registerRoutineInboundWebhookRoutes(router: Router, deps: Routin
   router.post('/:id/inbound-webhooks', (req: Request, res: Response) => {
     const routine = requireRoutine(res, req.params.id);
     if (!routine) return;
-    const body = (req.body ?? {}) as { rateLimitPerHour?: unknown };
+    const body = (req.body ?? {}) as { rateLimitPerHour?: unknown; payloadFilter?: unknown };
+    // D1: strict validation at configuration time (400 on a bad filter).
+    let payloadFilter: WebhookPayloadFilter | undefined;
+    if (body.payloadFilter !== undefined) {
+      try {
+        payloadFilter = validateWebhookPayloadFilter(body.payloadFilter);
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'invalid payloadFilter' });
+        return;
+      }
+    }
     const { trigger, token } = deps.inboundStore.create(routine.id, {
       rateLimitPerHour: typeof body.rateLimitPerHour === 'number' ? body.rateLimitPerHour : undefined,
+      payloadFilter,
     });
     // The token appears in this response ONLY — shown once, never listed.
     res.status(201).json({ ok: true, trigger, token, url: inboundUrl(deps, token) });
@@ -907,8 +960,18 @@ export function registerRoutineInboundWebhookRoutes(router: Router, deps: Routin
     if (!routine) return;
     const trigger = requireTrigger(res, routine, req.params.triggerId);
     if (!trigger) return;
-    const body = (req.body ?? {}) as { enabled?: unknown; rateLimitPerHour?: unknown };
+    const body = (req.body ?? {}) as { enabled?: unknown; rateLimitPerHour?: unknown; payloadFilter?: unknown };
     let next = trigger;
+    if (body.payloadFilter !== undefined) {
+      let filter: WebhookPayloadFilter | undefined;
+      try {
+        filter = validateWebhookPayloadFilter(body.payloadFilter);
+      } catch (err) {
+        res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'invalid payloadFilter' });
+        return;
+      }
+      next = deps.inboundStore.setPayloadFilter(trigger.id, filter ?? null) ?? next;
+    }
     if (typeof body.rateLimitPerHour === 'number') {
       next = deps.inboundStore.setRateLimitPerHour(trigger.id, body.rateLimitPerHour) ?? next;
     }

@@ -216,6 +216,9 @@ describe('delegate tool — evidence-only wiring', () => {
   it('does not change the advertised schema', () => {
     const [tool] = createDelegateTools({ spawn: stubSpawn().spawn, store })!;
     const params = tool!.parameters as { properties: Record<string, unknown> };
-    expect(Object.keys(params.properties)).toEqual(['task', 'tools', 'bot', 'via']);
+    // 'files' joined the schema with D2 (delegate file hand-off); the
+    // point of this test stands: returnMode is NOT advertised — it is
+    // resolved host-side, never chosen by the delegating model.
+    expect(Object.keys(params.properties)).toEqual(['task', 'tools', 'bot', 'files', 'via']);
   });
 });

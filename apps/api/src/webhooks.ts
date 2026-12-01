@@ -34,6 +34,7 @@
 // The TriggerStore/WorkflowRunner are constructed in the API boot sequence.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { evaluateWebhookPayloadFilter } from './webhook-payload-filter.js';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { WorkflowRunner } from '@mvp/workflows';
@@ -153,6 +154,13 @@ export function createRoutineWebhookRouter(opts: RoutineWebhookRouterOptions): R
       // Generic on purpose (B5's 'routine cannot run'): naming the
       // missing bot would leak internal state to an external sender.
       res.status(500).json({ error: 'routine cannot run' });
+      return;
+    }
+    // D1: payload field filter — evaluated only after authentication.
+    // A non-matching delivery is acknowledged (202, same as a fired one,
+    // so the sender learns nothing new) but starts no run.
+    if (trigger.payloadFilter && !evaluateWebhookPayloadFilter(trigger.payloadFilter, req.body)) {
+      res.status(202).json({ ok: true, filtered: true });
       return;
     }
     const sessionId = routine.sessionId ?? `routine_${routine.id}`;

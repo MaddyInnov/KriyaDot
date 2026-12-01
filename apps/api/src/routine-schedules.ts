@@ -312,8 +312,10 @@ interface ScheduleBase {
    */
   catchUp?: boolean;
   /**
-   * Consecutive run failures before the schedule auto-pauses (the user is
-   * notified). Integer 1..20, default 3.
+   * Consecutive run failures before the schedule enters failure backoff
+   * (D5: it slows down — hourly, then up to every four hours — instead of
+   * switching itself off; the user is notified once when backoff starts).
+   * Integer 1..20, default 3.
    */
   failureStreakLimit?: number;
 }
@@ -1070,8 +1072,20 @@ export interface RoutineSchedulerDeps {
    * older than this are too stale to record. Default 24h.
    */
   catchUpWindowMs?: number;
-  /** Called when a failure streak auto-pauses a schedule. */
+  /**
+   * Called when a failure streak auto-pauses a schedule. Pre-D5 hosts
+   * wired this as the user notification; D5 keeps calling it (once, when
+   * backoff engages) when onScheduleBackoff is not provided, so existing
+   * notifications keep working.
+   */
   onScheduleAutoPaused?: (routine: BotRoutine, streak: number) => void;
+  /**
+   * D5: called ONCE when a schedule enters failure backoff (the streak
+   * reached failureStreakLimit). The schedule is NOT disabled — it keeps
+   * firing at lengthening intervals (see failureBackoffMs) and held
+   * occurrences are recorded as missed runs with the reason.
+   */
+  onScheduleBackoff?: (routine: BotRoutine, streak: number, backoffUntil: number) => void;
   /**
    * Limit-reset resumes (W1): durable pending resumes for limit-blocked
    * routines. When set, tick() fires due resumes and
@@ -1082,6 +1096,12 @@ export interface RoutineSchedulerDeps {
   onLimitResetResume?: (resume: LimitResetResume, routine: BotRoutine) => void;
   /** Global pause gate (W14d): while paused, ticks skip entirely. */
   isPaused?: () => boolean;
+  /**
+   * Per-bot pause gate (D3): a paused bot's scheduled fires are held —
+   * recorded as missed runs with the reason — while other bots' routines
+   * fire normally.
+   */
+  isBotPaused?: (botId: string) => boolean;
   /**
    * Executor gate (front-door Part 5): when set, this server fires a
    * routine only when shouldExecute(routine) is true — i.e. the routine's
@@ -1115,6 +1135,18 @@ export interface RoutineSchedulerDeps {
   lastBotActivityAt?: (botId: string) => number | undefined;
 }
 
+/**
+ * D5 failure backoff curve (OpenMausBot v0.1.161 delta): once a streak
+ * reaches the limit, the schedule waits 1h before its next fire; each
+ * further consecutive failure doubles the wait, capped at 4h. A success
+ * clears the streak (and the backoff) entirely.
+ */
+export function failureBackoffMs(consecutiveFailures: number, limit: number): number {
+  const HOUR = 60 * 60 * 1000;
+  const over = Math.max(0, consecutiveFailures - limit);
+  return Math.min(4 * HOUR, HOUR * 2 ** Math.min(over, 2));
+}
+
 /** Missed occurrences older than this are too stale to record (boot catch-up). */
 export const DEFAULT_CATCH_UP_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Bounded backfill: at most this many catch-up runs per routine per boot. */
@@ -1140,6 +1172,8 @@ export class RoutineScheduler {
   private readonly startupFired = new Set<string>();
   private booted = false;
   private readonly executor: RoutineRunExecutor | undefined;
+  /** D5: routineId → active failure backoff (in-memory; held occurrences are durably recorded as missed runs). */
+  private readonly failureBackoff = new Map<string, { until: number; streak: number }>();
 
   constructor(private readonly deps: RoutineSchedulerDeps) {
     this.executor =
@@ -1521,25 +1555,48 @@ export class RoutineScheduler {
   }
 
   /**
-   * After a run settles, check the failure streak: at failureStreakLimit
-   * (default 3) consecutive failures the schedule auto-pauses and the
-   * onScheduleAutoPaused hook notifies the user.
+   * After a run settles, check the failure streak (D5): at
+   * failureStreakLimit (default 3) consecutive failures the schedule
+   * enters failure BACKOFF instead of switching itself off — it keeps
+   * firing at lengthening intervals (failureBackoffMs: 1h → 2h → 4h)
+   * and occurrences held by the backoff are recorded as missed runs
+   * with the reason, so the run history shows every skip. The user is
+   * notified ONCE when backoff engages (onScheduleBackoff, falling back
+   * to the legacy onScheduleAutoPaused hook). A success clears both
+   * the streak and the backoff. Schedules disabled by the USER stay
+   * disabled — backoff never re-enables anything.
    */
   private checkStreak(routine: BotRoutine): void {
-    const { runStore, routineStore } = this.deps;
+    const { runStore } = this.deps;
     const schedule = routine.schedule;
     if (!runStore || !schedule || !schedule.enabled) return;
     const limit = schedule.failureStreakLimit ?? 3;
     const { consecutiveFailures } = runStore.getStreak(routine.id);
-    if (consecutiveFailures >= limit) {
-      routineStore.setScheduleEnabled(routine.id, false);
-      const paused: BotRoutine = { ...routine, schedule: { ...schedule, enabled: false } };
+    if (consecutiveFailures < limit) {
+      if (consecutiveFailures === 0) this.failureBackoff.delete(routine.id);
+      return;
+    }
+    const now = this.deps.now?.() ?? Date.now();
+    const until = now + failureBackoffMs(consecutiveFailures, limit);
+    const already = this.failureBackoff.get(routine.id);
+    this.failureBackoff.set(routine.id, { until, streak: consecutiveFailures });
+    if (!already) {
       try {
-        this.deps.onScheduleAutoPaused?.(paused, consecutiveFailures);
+        if (this.deps.onScheduleBackoff) {
+          this.deps.onScheduleBackoff(routine, consecutiveFailures, until);
+        } else {
+          this.deps.onScheduleAutoPaused?.(routine, consecutiveFailures);
+        }
       } catch (err) {
-        console.error('[routine-scheduler] onScheduleAutoPaused threw:', err instanceof Error ? err.message : err);
+        console.error('[routine-scheduler] backoff notification threw:', err instanceof Error ? err.message : err);
       }
     }
+  }
+
+  /** True while a routine is inside its failure-backoff window (D5). */
+  private inBackoff(routineId: string, at: number): { until: number; streak: number } | undefined {
+    const b = this.failureBackoff.get(routineId);
+    return b && at < b.until ? b : undefined;
   }
 
   /** Invoke onFire without letting a throwing listener break the scheduler. */
@@ -1552,6 +1609,25 @@ export class RoutineScheduler {
   }
 
   private async fire(routine: BotRoutine, at: number, opts?: { catchUp?: boolean }): Promise<void> {
+    // Per-bot pause (D3): a paused bot's fires are held and recorded as
+    // missed runs; the schedule itself stays enabled and resumes firing
+    // when the bot is resumed.
+    if (this.deps.isBotPaused?.(routine.botId)) {
+      this.recordMissed(routine, at, 'held: bot is paused');
+      return;
+    }
+    // Failure backoff (D5): a schedule in its backoff window does not
+    // fire; the held occurrence is recorded as a missed run with the
+    // reason, so the history shows the skip instead of a silent gap.
+    const backoff = this.inBackoff(routine.id, at);
+    if (backoff) {
+      this.recordMissed(
+        routine,
+        at,
+        `held by failure backoff until ${new Date(backoff.until).toISOString()} after ${backoff.streak} consecutive failures`,
+      );
+      return;
+    }
     // Resource guard (B3): every scheduled path (time grid, startup,
     // idle, catch-up backfill) funnels through fire(), so the shed gate
     // lives here exactly once. A shed occurrence is recorded as missed
