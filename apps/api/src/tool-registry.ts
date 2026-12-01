@@ -9,6 +9,7 @@
 import path from 'node:path';
 import {
   BotMemoryStore,
+  FileCheckpointStore,
   LspManager,
   MCPClient,
   McpOAuthClient,
@@ -58,6 +59,12 @@ export interface BuiltRegistry {
    */
   userSkillStore: UserSkillStore;
   /**
+   * H5 file-checkpoint store (<dataDir>/file-checkpoints.db): pre-write
+   * snapshots for the built-in file tools, shared with the
+   * /api/file-checkpoints routes for list + rollback.
+   */
+  fileCheckpointStore: FileCheckpointStore;
+  /**
    * Connect to configured MCP servers and register their tools.
    * Deferred until after the HTTP server is listening so a slow/failing
    * MCP server (e.g. npx registry timeouts) never delays boot. Mutates the
@@ -103,13 +110,17 @@ export async function buildToolRegistry(opts: {
   // CA-9: ONE LspManager shared by the coding tools and write_file so
   // post-edit formatting + diagnostics come from the same server fleet.
   const sharedLspManager = new LspManager();
-  for (const tool of createBuiltInTools({ workspaceDir: resolveWorkspace, lspManager: sharedLspManager })) {
+  // H5: ONE checkpoint store for every built-in file-mutation seam
+  // (write_file + edit/patch/notebook_edit). It lives in the data dir,
+  // outside every workspace the agent can reach.
+  const fileCheckpointStore = new FileCheckpointStore(opts.dataDir);
+  for (const tool of createBuiltInTools({ workspaceDir: resolveWorkspace, lspManager: sharedLspManager, checkpoints: fileCheckpointStore })) {
     registry.set(tool.name, tool);
   }
   // Phase 2: coding tools (patch/edit/glob/grep/LSP), per-bot memory tools,
   // and read_skill (progressive skill disclosure). All are ordinary registry
   // tools, so deny-by-default governance applies to each of them.
-  for (const tool of createCodingTools({ workspaceDir: resolveWorkspace, embedder: opts.embedder, lspManager: sharedLspManager })) {
+  for (const tool of createCodingTools({ workspaceDir: resolveWorkspace, embedder: opts.embedder, lspManager: sharedLspManager, checkpoints: fileCheckpointStore })) {
     registry.set(tool.name, tool);
   }
   // Wave-3 closure (CA-13 / ADD-6 / CA-12): background shell processes with
@@ -277,11 +288,17 @@ export async function buildToolRegistry(opts: {
     connections,
     mcpClientsByServer,
     userSkillStore,
+    fileCheckpointStore,
     connectMcp,
     close: async () => {
       await Promise.allSettled(clients.map((c) => c.close()));
       try {
         userSkillStore.close();
+      } catch {
+        // ignore
+      }
+      try {
+        fileCheckpointStore.close();
       } catch {
         // ignore
       }

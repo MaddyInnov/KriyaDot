@@ -39,6 +39,7 @@ export * from './sqlite.js';
 export * from './confine.js';
 export * from './user-skills.js';
 export * from './skill-history.js';
+export * from './file-checkpoints.js';
 export * from './skill-assertions.js';
 export * from './skill-tiers.js';
 export * from './agent-import.js';

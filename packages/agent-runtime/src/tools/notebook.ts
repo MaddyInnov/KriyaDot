@@ -137,7 +137,17 @@ export function notebookReadTool(workspaceDir: WorkspaceSource, confineFn: (ws: 
   };
 }
 
-export function notebookEditTool(workspaceDir: WorkspaceSource, confineFn: (ws: string, p: string) => string): ToolDefinition {
+export function notebookEditTool(
+  workspaceDir: WorkspaceSource,
+  confineFn: (ws: string, p: string) => string,
+  /**
+   * H5: optional pre-write hook invoked (with the resolved workspace and
+   * absolute path) immediately before every save, so the host can
+   * snapshot the prior notebook state for rollback. See
+   * file-checkpoints.ts.
+   */
+  onBeforeWrite?: (ws: string, abs: string, ctx: import('../types.js').ToolContext) => void,
+): ToolDefinition {
   return {
     name: 'notebook_edit',
     mutating: true,
@@ -183,6 +193,7 @@ export function notebookEditTool(workspaceDir: WorkspaceSource, confineFn: (ws: 
           ...(cellType === 'code' ? { outputs: [], execution_count: null } : {}),
         };
         nb.cells.splice(after + 1, 0, cell);
+        onBeforeWrite?.(ws, abs, ctx);
         saveNotebook(abs, nb);
         return { path: String(args.path), action, insertedAt: after + 1, cellCount: nb.cells.length };
       }
@@ -197,11 +208,13 @@ export function notebookEditTool(workspaceDir: WorkspaceSource, confineFn: (ws: 
         if (typeof args.cellType === 'string' && ['code', 'markdown', 'raw'].includes(args.cellType)) {
           cell.cell_type = args.cellType;
         }
+        onBeforeWrite?.(ws, abs, ctx);
         saveNotebook(abs, nb);
         return { path: String(args.path), action, cellIndex: idx, ...(cell.id ? { cellId: cell.id } : {}), cellCount: nb.cells.length };
       }
       if (action === 'delete') {
         const [removed] = nb.cells.splice(idx, 1);
+        onBeforeWrite?.(ws, abs, ctx);
         saveNotebook(abs, nb);
         return {
           path: String(args.path),

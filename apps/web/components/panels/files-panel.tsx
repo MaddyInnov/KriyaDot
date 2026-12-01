@@ -21,6 +21,17 @@ export interface FileNode {
   pinned?: boolean;
 }
 
+/** H5: one pre-write snapshot recorded by an agent file tool. */
+interface FileCheckpoint {
+  id: number;
+  path: string;
+  createdAt: string;
+  tool: string;
+  kind: 'bytes' | 'absent' | 'metadata-only';
+  size: number | null;
+  rollbackAvailable: boolean;
+}
+
 function formatBytes(n?: number): string {
   if (n === undefined) return '';
   if (n < 1024) return `${n} B`;
@@ -165,6 +176,64 @@ export function FilesPanel() {
 
   const crumbs = useMemo(() => (selected ? selected.path.split('/') : []), [selected]);
 
+  // H5: agent-edit checkpoints for the selected file (pre-write snapshots
+  // taken by write_file/edit/patch/notebook_edit). Rolling back restores
+  // the snapshot's prior state; the rollback itself is checkpointed, so
+  // it can be undone from this same list.
+  const [checkpoints, setCheckpoints] = useState<FileCheckpoint[] | null>(null);
+  const [checkpointNotice, setCheckpointNotice] = useState<string | null>(null);
+  const loadCheckpoints = useCallback(() => {
+    if (!selected) {
+      setCheckpoints(null);
+      return;
+    }
+    const qs = new URLSearchParams({ path: selected.path });
+    if (scope) qs.set('botId', scope);
+    authedFetch(`/api/file-checkpoints?${qs.toString()}`)
+      .then((r) => r.json())
+      .then((j) => {
+        if (j.ok && Array.isArray(j.checkpoints)) setCheckpoints(j.checkpoints as FileCheckpoint[]);
+        else setCheckpoints([]);
+      })
+      .catch(() => setCheckpoints([]));
+  }, [selected, scope]);
+
+  useEffect(() => {
+    setCheckpointNotice(null);
+    loadCheckpoints();
+  }, [loadCheckpoints]);
+
+  const rollbackCheckpoint = useCallback(
+    (cp: FileCheckpoint) => {
+      if (
+        !window.confirm(
+          `Roll back "${cp.path}" to the state before the ${cp.tool} edit at ${new Date(cp.createdAt).toLocaleString()}?\n\n` +
+            'The current state is snapshotted first, so this rollback can itself be undone.',
+        )
+      ) {
+        return;
+      }
+      authedFetch('/api/file-checkpoints/rollback', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: cp.id }),
+      })
+        .then(async (r) => {
+          const j = (await r.json()) as { ok: boolean; error?: string; result?: { action?: string } };
+          if (!j.ok) throw new Error(j.error ?? `Rollback failed (HTTP ${r.status})`);
+          setCheckpointNotice(
+            j.result?.action === 'deleted-file'
+              ? 'Rolled back: the file was removed (it did not exist before that agent edit).'
+              : 'Rolled back to the checkpoint state.',
+          );
+          loadCheckpoints();
+          if (selected) openFile(selected);
+        })
+        .catch((e) => setCheckpointNotice(e instanceof Error ? e.message : String(e)));
+    },
+    [loadCheckpoints, openFile, selected],
+  );
+
   return (
     <div
       className={`files-layout kd-files${treeCol.collapsed ? ' kd-tree-collapsed' : ''}`}
@@ -270,6 +339,50 @@ export function FilesPanel() {
                 <CodeBlock code={content} path={selected.path} maxHeight={560} />
                 {truncated && <div className="muted small mt">Truncated — file is large.</div>}
               </>
+            )}
+            {/* H5: agent-edit checkpoints + rollback for this file. */}
+            {checkpoints && checkpoints.length > 0 && (
+              <div className="file-checkpoints" style={{ marginTop: 16 }}>
+                <div className="label">Agent checkpoints</div>
+                <div className="muted small">
+                  Snapshots taken before agent edits to this file. Rollback restores the earlier state
+                  (and snapshots the current one first, so a rollback can itself be undone).
+                </div>
+                {checkpointNotice && <div className="muted small mt">{checkpointNotice}</div>}
+                <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0 0' }}>
+                  {checkpoints.map((cp) => (
+                    <li
+                      key={cp.id}
+                      style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', fontSize: 12 }}
+                    >
+                      <span>{new Date(cp.createdAt).toLocaleString()}</span>
+                      <span className="muted">via {cp.tool}</span>
+                      <span className="muted">
+                        {cp.kind === 'absent'
+                          ? 'did not exist before'
+                          : cp.kind === 'metadata-only'
+                            ? `too large to snapshot (${formatBytes(cp.size ?? undefined)})`
+                            : formatBytes(cp.size ?? undefined)}
+                      </span>
+                      <button
+                        className="btn btn-sm"
+                        disabled={!cp.rollbackAvailable}
+                        title={
+                          cp.rollbackAvailable
+                            ? 'Restore the file to this checkpoint state'
+                            : 'Rollback unavailable: the file exceeded the snapshot size cap when this checkpoint was taken'
+                        }
+                        onClick={() => rollbackCheckpoint(cp)}
+                      >
+                        Roll back
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {checkpoints && checkpoints.length === 0 && checkpointNotice && (
+              <div className="muted small mt">{checkpointNotice}</div>
             )}
           </>
         )}

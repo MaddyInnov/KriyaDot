@@ -96,6 +96,7 @@ import { registerBotTeamToolsWiring } from './bot-team-wiring.js';
 import { applyChiefOverlays, registerChiefToolsWiring } from './chief-wiring.js';
 import { createChiefRouter } from './chief-routes.js';
 import { createBotConversationsRouter } from './bot-conversations-routes.js';
+import { createOpenAiFacadeRouter } from './openai-facade-routes.js';
 import { createAgentDetectRouter } from './agent-detect-routes.js';
 import { createCliAuthRouter } from './cli-auth-routes.js';
 import { createAgentImportRouter } from './agent-import-routes.js';
@@ -228,6 +229,7 @@ import {
   getSupervisorStats,
 } from '@mvp/agent-runtime';
 import { registerWorktreeRoutes } from './worktrees-routes.js';
+import { registerFileCheckpointRoutes } from './file-checkpoint-routes.js';
 import { createWorktreeTools } from '@mvp/agent-runtime/dist/worktrees.js';
 import { FederationService } from '@mvp/agent-runtime/dist/federation.js';
 import { HookBus, loadPlugins } from '@mvp/agent-runtime/dist/hooks.js';
@@ -827,7 +829,7 @@ async function boot(): Promise<void> {
   // discovery so every surface embeds identically.
   const platformEmbedder = (await selectDefaultEmbedder()).embedder;
 
-  const { registry: toolRegistry, connections: mcpConnections, mcpClientsByServer, userSkillStore, connectMcp, close: closeMcp } =
+  const { registry: toolRegistry, connections: mcpConnections, mcpClientsByServer, userSkillStore, fileCheckpointStore, connectMcp, close: closeMcp } =
     await buildToolRegistry({
       workspaceDir: config.workspaceDir,
       dataDir: config.dataDir,
@@ -3290,6 +3292,18 @@ async function boot(): Promise<void> {
       audit,
     });
     app.use('/api/health-sync', healthSyncRouter);
+    // H5 file checkpoints: list the agent file tools' pre-write snapshots
+    // and roll a file back (the store itself lives in buildToolRegistry).
+    const fileCheckpointRouter = express.Router();
+    registerFileCheckpointRoutes(fileCheckpointRouter, {
+      store: fileCheckpointStore,
+      resolveWorkspaceRoot: (botId) => {
+        const bot = botId ? botsById.get(botId) : undefined;
+        return bot ? workspaceDirForBotConfig(bot) : config.workspaceDir;
+      },
+      audit,
+    });
+    app.use('/api/file-checkpoints', fileCheckpointRouter);
     // DA-1 data export (FL-7 link rail) + DA-2 full reset (real
     // active-turn counter — reset refuses mid-turn unless forced).
     const { createDataExportRouter } = await import('./data-export.js');
@@ -4544,6 +4558,25 @@ async function boot(): Promise<void> {
     createBotConversationsRouter({
       store: botConversationStore,
       getBots: () => seed.bots,
+    }),
+  );
+  // H8: OpenAI-compatible facade (/v1/chat/completions + /v1/models).
+  // Mounted OUTSIDE /api by design (the OpenAI base-URL convention), so
+  // the router enforces principal auth itself — the same credentials as
+  // the rest of the API. Turns run through agentRuntime.runTurn, the
+  // normal path: governance, approvals, the spend-cap gate and the H2
+  // safety ceiling all apply unchanged (see openai-facade-routes.ts).
+  app.use(
+    '/v1',
+    createOpenAiFacadeRouter({
+      getBots: () => seed.bots,
+      runTurn: (opts) => agentRuntime.runTurn(opts),
+      seedSession: (botId, messages) => {
+        const sessionId = agentRuntime.sessionStore.createSession(botId);
+        for (const m of messages) agentRuntime.sessionStore.appendMessage(sessionId, m);
+        return sessionId;
+      },
+      principal: { dataDir: config.dataDir, loopbackToken },
     }),
   );
   app.use(

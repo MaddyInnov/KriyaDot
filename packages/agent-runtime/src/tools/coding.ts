@@ -44,6 +44,7 @@ import { LspManager, summarizeDiagnostics, type LspManagerOptions } from '../lsp
 import { formatFile, type FormatterRunner, type FormatterSpec } from './formatters.js';
 import { IgnoreMatcher } from './ignore.js';
 import { notebookEditTool, notebookReadTool } from './notebook.js';
+import { checkpointBeforeWrite, type FileCheckpointStore } from '../file-checkpoints.js';
 
 /**
  * Embedder injection for `search_code_semantic` (#60): the platform
@@ -74,6 +75,13 @@ export interface CodingToolsOptions {
    * edit/patch tools. Default true; set false to disable both halves.
    */
   postEdit?: boolean;
+  /**
+   * H5: pre-write checkpoint store; when set, edit/patch/notebook_edit
+   * snapshot the prior state of every file they mutate (patch deletes
+   * included) so the user can roll agent edits back. See
+   * file-checkpoints.ts for the retention policy and scope boundaries.
+   */
+  checkpoints?: FileCheckpointStore;
 }
 
 /**
@@ -478,6 +486,16 @@ function patchTool(env: CodingEnv): ToolDefinition {
 
       if (!dryRun) {
         for (const p of pending) {
+          // H5: snapshot prior state before the mutation lands (deletes
+          // included — an agent delete via patch is checkpointed here;
+          // the workspace trash separately covers human UI deletes).
+          checkpointBeforeWrite(env.opts.checkpoints, {
+            workspaceRoot: p.resolved.root,
+            absPath: p.abs,
+            tool: 'patch',
+            sessionId: ctx?.sessionId,
+            botId: ctx?.botId,
+          });
           if (p.action === 'deleted') {
             unlinkSync(p.abs);
           } else {
@@ -580,6 +598,14 @@ function editTool(env: CodingEnv): ToolDefinition {
           ...replacement,
           ...lines.slice(endLine),
         ];
+        // H5: snapshot prior state before the edit lands.
+        checkpointBeforeWrite(env.opts.checkpoints, {
+          workspaceRoot: resolvedPath.root,
+          absPath: file,
+          tool: 'edit',
+          sessionId: ctx?.sessionId,
+          botId: ctx?.botId,
+        });
         writeFileSync(file, nextLines.join('\n'), 'utf8');
         const enrich = await postEditEnrich(env, [resolvedPath]);
         return {
@@ -607,6 +633,14 @@ function editTool(env: CodingEnv): ToolDefinition {
         );
       }
       const next = content.split(oldText).join(newText);
+      // H5: snapshot prior state before the edit lands.
+      checkpointBeforeWrite(env.opts.checkpoints, {
+        workspaceRoot: resolvedPath.root,
+        absPath: file,
+        tool: 'edit',
+        sessionId: ctx?.sessionId,
+        botId: ctx?.botId,
+      });
       writeFileSync(file, next, 'utf8');
       const enrich = await postEditEnrich(env, [resolvedPath]);
       return { path: String(args.path), replacements: count, ...enrich };
@@ -1286,7 +1320,19 @@ export function createCodingTools(opts: CodingToolsOptions): ToolDefinition[] {
     lspReferencesTool(env),
     lspDiagnosticsTool(env),
     notebookReadTool(opts.workspaceDir, confineFn),
-    notebookEditTool(opts.workspaceDir, confineFn),
+    notebookEditTool(opts.workspaceDir, confineFn, (ws, abs, ctx) => {
+      // H5: snapshot against the primary workspace root. A notebook in
+      // an additional (multi-root) root fails the snapshot's own
+      // confinement check and is skipped with a logged warning by
+      // checkpointBeforeWrite — never silently, never blocking the edit.
+      checkpointBeforeWrite(opts.checkpoints, {
+        workspaceRoot: ws,
+        absPath: abs,
+        tool: 'notebook_edit',
+        sessionId: ctx?.sessionId,
+        botId: ctx?.botId,
+      });
+    }),
     addWorkspaceDirTool(env),
   ];
 }

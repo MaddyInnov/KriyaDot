@@ -19,6 +19,7 @@ import { runPostEditPipeline } from './coding.js';
 // CLI kill-switch catch `rm -rfv /etc`, `rm -rf --one-file-system /`, etc.
 import { catastrophicRmTarget } from '@mvp/governance';
 import { confineRealpath } from '../confine.js';
+import { checkpointBeforeWrite, type FileCheckpointStore } from '../file-checkpoints.js';
 
 const MAX_OUTPUT_BYTES = 8 * 1024; // 8KB truncation for command output
 const MAX_FETCH_BYTES = 200 * 1024; // 200KB cap for web_fetch
@@ -109,7 +110,11 @@ function readFileTool(workspaceDir: WorkspaceSource): ToolDefinition {
   };
 }
 
-function writeFileTool(workspaceDir: WorkspaceSource, lspManager?: LspManager): ToolDefinition {
+function writeFileTool(
+  workspaceDir: WorkspaceSource,
+  lspManager?: LspManager,
+  checkpoints?: FileCheckpointStore,
+): ToolDefinition {
   return {
     name: 'write_file',
     mutating: true,
@@ -126,6 +131,15 @@ function writeFileTool(workspaceDir: WorkspaceSource, lspManager?: LspManager): 
     handler: async (args, ctx) => {
       const root = resolveWorkspaceDir(workspaceDir, ctx);
       const file = confine(root, String(args.path));
+      // H5: snapshot the prior state before the overwrite lands, so the
+      // user can roll this edit back (see file-checkpoints.ts).
+      checkpointBeforeWrite(checkpoints, {
+        workspaceRoot: root,
+        absPath: file,
+        tool: 'write_file',
+        sessionId: ctx?.sessionId,
+        botId: ctx?.botId,
+      });
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, String(args.content), 'utf8');
       const result: Record<string, unknown> = {
@@ -577,12 +591,17 @@ function webFetchTool(): ToolDefinition {
 
 /** Built-in tools available to every bot: file I/O, shell, web, and interactive questions. */
 export function createBuiltInTools(
-  opts: { workspaceDir: WorkspaceSource; lspManager?: LspManager } & WebSearchOptions,
+  opts: {
+    workspaceDir: WorkspaceSource;
+    lspManager?: LspManager;
+    /** H5: pre-write checkpoint store; when set, write_file snapshots prior state. */
+    checkpoints?: FileCheckpointStore;
+  } & WebSearchOptions,
 ): ToolDefinition[] {
   const { workspaceDir } = opts;
   return [
     readFileTool(workspaceDir),
-    writeFileTool(workspaceDir, opts.lspManager),
+    writeFileTool(workspaceDir, opts.lspManager, opts.checkpoints),
     listFolderTool(workspaceDir),
     runCommandTool(workspaceDir),
     webSearchTool(opts),
