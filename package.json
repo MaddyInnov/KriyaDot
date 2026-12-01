@@ -15,8 +15,11 @@
     "dev:api": "npm run dev --workspace=@mvp/api",
     "dev:web": "npm run dev --workspace=@mvp/web",
     "test": "npm run test --workspaces --if-present",
+    "check:layers": "node scripts/check-layer-contracts.mjs",
+    "preflight": "node scripts/preflight.mjs",
     "build:binary": "bash scripts/build-server-binary.sh",
-    "build:desktop-binaries": "bash scripts/build-desktop.sh"
+    "build:desktop-binaries": "bash scripts/build-desktop.sh",
+    "test:eval-replay": "npm run test:eval-replay --workspace=@mvp/agent-runtime"
   },
   "version": "0.1.0",
   "workspaces": [

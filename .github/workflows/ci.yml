@@ -35,3 +35,28 @@ jobs:
       # so compiled output must exist before vitest runs.
       - run: npm run build
       - run: npm test
+
+  # H6 (Hachi parity): eval replay through the REAL agent loop as a
+  # blocking gate. The replay suite also runs inside build-test's
+  # `npm test`; this dedicated job exists so a behavioural regression
+  # is visible as its own named failure (and can be made a required
+  # status check in branch protection — a repo-settings step, see
+  # hidden_files/hachi-parity/H6.md). Strict gate: any failing corpus
+  # case fails this job. Zero paid usage: scripted providers only.
+  eval-replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      # The replay imports agent-runtime sources via vitest; build its
+      # workspace dependency (@mvp/governance types) and the package
+      # itself so a compile break fails here too, not just in build-test.
+      - run: npm run build --workspace=@mvp/governance
+      - run: npm run build --workspace=@mvp/agent-runtime
+      - run: npm run test:eval-replay

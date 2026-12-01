@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# H6 (Hachi parity): scheduled eval-replay report.
+#
+# Runs the same H6 corpus replay as the blocking `eval-replay` CI job,
+# but on a schedule (and on demand) purely to TRACK loop behaviour over
+# time: the suite writes its JSON + Markdown summary (because
+# EVAL_REPLAY_REPORT_DIR is set) and this workflow uploads it as an
+# artifact. Non-blocking by nature — it gates no merge; a red run here
+# is a signal to look, the merge gate is ci.yml's eval-replay job.
+name: Eval Report
+
+on:
+  schedule:
+    # Weekly, Mondays 06:17 UTC (off the hour, per cron etiquette).
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  eval-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build --workspace=@mvp/governance
+      - run: npm run build --workspace=@mvp/agent-runtime
+
+      - name: Run eval replay with report emission
+        env:
+          EVAL_REPLAY_REPORT_DIR: eval-replay-report
+        run: npm run test:eval-replay
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-replay-report
+          path: eval-replay-report/
+          if-no-files-found: warn

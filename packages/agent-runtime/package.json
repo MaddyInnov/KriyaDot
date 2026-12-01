@@ -13,16 +13,26 @@
   },
   "license": "Apache-2.0",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./sdk": { "types": "./dist/sdk.d.ts", "default": "./dist/sdk.js" },
-    "./dist/*": { "types": "./dist/*.d.ts", "default": "./dist/*" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    },
+    "./dist/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*"
+    }
   },
   "main": "dist/index.js",
   "name": "@mvp/agent-runtime",
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"require('fs').mkdirSync('dist/providers',{recursive:true});require('fs').copyFileSync('src/providers/catalog.json','dist/providers/catalog.json');require('fs').copyFileSync('src/providers/provider-manifest.json','dist/providers/provider-manifest.json');require('fs').copyFileSync('src/providers/agent-registry.json','dist/providers/agent-registry.json');require('fs').mkdirSync('dist/profiles-data',{recursive:true});require('fs').copyFileSync('src/profiles-data/subagent-profiles.json','dist/profiles-data/subagent-profiles.json')\"",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:eval-replay": "vitest run test/eval-replay.test.ts"
   },
   "types": "dist/index.d.ts",
   "version": "0.1.0",

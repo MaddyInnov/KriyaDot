@@ -115,6 +115,8 @@ export * from './agent-definitions.js';
 export * from './worktrees.js';
 export * from './fusion.js';
 export * from './evals.js';
+export * from './eval-replay.js';
+export * from './eval-replay-corpus.js';
 export * from './self-update.js';
 export * from './update-manifest.js';
 export * from './team-markdown.js';
