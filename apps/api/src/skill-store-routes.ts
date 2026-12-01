@@ -8,6 +8,9 @@
 //   GET    /skills/:name              skill detail
 //   POST   /skills                    create (manual authoring) → disabled
 //   PATCH  /skills/:name              update description/content/scope/version
+//   GET    /skills/:name/history      H3: append-only version history (no content)
+//   GET    /skills/:name/history/:seq H3: one recorded version, with content
+//   POST   /skills/:name/rollback     H3: { seq } → restore as a NEW version
 //   POST   /skills/:name/enable       disabled → active
 //   POST   /skills/:name/disable      active → disabled
 //   DELETE /skills/:name              delete (must be disabled first)
@@ -32,11 +35,13 @@
 
 import express, { type Router } from 'express';
 import {
+  SkillConflictError,
   SkillExistsError,
   SkillNameError,
   SkillNotFoundError,
   SkillStateError,
   parseSkillScope,
+  serializeSkillVersion,
   serializeUserSkill,
 } from '@mvp/agent-runtime';
 import type { BotConfig, UserSkillRecord, UserSkillStatus } from '@mvp/agent-runtime';
@@ -82,6 +87,12 @@ function mapStoreError(err: unknown, res: express.Response, action: string): voi
     return;
   }
   if (err instanceof SkillExistsError) {
+    res.status(409).json(errorBody(message));
+    return;
+  }
+  if (err instanceof SkillConflictError) {
+    // H3: an agent write based on an older version than a newer human
+    // edit — a conflict the caller must resolve, not a server fault.
     res.status(409).json(errorBody(message));
     return;
   }
@@ -179,6 +190,7 @@ export function createSkillStoreRouter(deps: SkillStoreRouterDeps): Router {
         scope: body['scope'] === undefined ? undefined : parseSkillScope(body['scope']),
         source: 'manual',
         createdByBot: undefined,
+        changelog: typeof body['changelog'] === 'string' ? body['changelog'] : undefined,
       });
       audit('skill.created', { actor: actorOf(req), detail: { name: rec.name, source: 'manual' } });
       res.status(201).json({
@@ -207,11 +219,79 @@ export function createSkillStoreRouter(deps: SkillStoreRouterDeps): Router {
       if (body['examples'] !== undefined) patch.examples = body['examples'] as string;
       if (body['version'] !== undefined) patch.version = body['version'] as string;
       if (body['scope'] !== undefined) patch.scope = parseSkillScope(body['scope']);
-      const rec = store.updateSkill(req.params.name, patch);
+      // H3: API/UI edits are human writes; the store records them as
+      // human versions (auto patch-bump when no explicit version given).
+      const rec = store.updateSkill(req.params.name, patch, {
+        author: 'human',
+        actor: actorOf(req),
+        changelog: typeof body['changelog'] === 'string' ? body['changelog'] : undefined,
+        baseVersion: typeof body['baseVersion'] === 'string' ? body['baseVersion'] : undefined,
+      });
       audit('skill.updated', { actor: actorOf(req), detail: { name: rec.name, fields: Object.keys(patch) } });
       res.json({ ok: true, skill: serialize(rec) });
     } catch (err) {
       mapStoreError(err, res, 'update skill');
+    }
+  });
+
+  // ---- Version history (H3, append-only) --------------------------------------
+  router.get('/:name/history', (req, res) => {
+    try {
+      const history = store.getSkillHistory(req.params.name);
+      if (history.length === 0 && !store.get(req.params.name)) {
+        res.status(404).json(errorBody(`Unknown skill: "${req.params.name}"`));
+        return;
+      }
+      res.json({ ok: true, skill: req.params.name, history: history.map((e) => serializeSkillVersion(e)) });
+    } catch (err) {
+      mapStoreError(err, res, 'load skill history');
+    }
+  });
+
+  router.get('/:name/history/:seq', (req, res) => {
+    try {
+      const seq = Number(req.params.seq);
+      if (!Number.isInteger(seq) || seq < 1) {
+        res.status(400).json(errorBody(`Invalid history seq "${req.params.seq}" — expected a positive integer.`));
+        return;
+      }
+      const entry = store.getSkillVersion(req.params.name, seq);
+      if (!entry) {
+        res.status(404).json(errorBody(`Skill "${req.params.name}" has no recorded version #${seq}.`));
+        return;
+      }
+      res.json({ ok: true, version: serializeSkillVersion(entry, { includeContent: true }) });
+    } catch (err) {
+      mapStoreError(err, res, 'load skill version');
+    }
+  });
+
+  // ---- Rollback (H3): restore a prior version as a NEW version ------------------
+  router.post('/:name/rollback', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    try {
+      const seq = typeof body['seq'] === 'number' ? body['seq'] : Number(body['seq']);
+      if (!Number.isInteger(seq) || seq < 1) {
+        res.status(400).json(errorBody('Rollback requires { seq: <history version number> }.'));
+        return;
+      }
+      const { record, entry } = store.rollbackSkill(req.params.name, seq, {
+        author: 'human',
+        actor: actorOf(req),
+        changelog: typeof body['changelog'] === 'string' ? body['changelog'] : undefined,
+      });
+      audit('skill.rolled_back', {
+        actor: actorOf(req),
+        detail: { name: record.name, restoredSeq: seq, newVersion: record.version },
+      });
+      res.json({
+        ok: true,
+        skill: serialize(record),
+        version: serializeSkillVersion(entry),
+        message: `Skill "${record.name}" rolled back: v${entry.version} now carries the content of history #${seq}. History is append-only — nothing was rewritten.`,
+      });
+    } catch (err) {
+      mapStoreError(err, res, 'roll back skill');
     }
   });
 

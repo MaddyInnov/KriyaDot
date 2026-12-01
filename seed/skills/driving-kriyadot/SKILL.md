@@ -1,6 +1,7 @@
 ---
 name: driving-kriyadot
 description: Drive a KriyaDot instance from an external agent — via its HTTP API, the kriyadot CLI, or its MCP server — to run bot turns, manage threads and routines, and handle approval-gated actions.
+dense: "Drive a KriyaDot instance from an external agent — via its HTTP API, the kriyadot CLI, or its MCP server — to run bot turns, manage threads and routines, and handle approval-gated actions. Sections: 0. Prerequisites and auth; 1. The kriyadot CLI; 2. The HTTP API; Running a turn: POST /api/chat; 3. The platform MCP server; 4. Operating rules. KriyaDot is a local-first AI agent platform: bots with tools, skills,"
 activation:
   keywords: ["drive kriyadot", "kriyadot api", "kriyadot cli", "external agent"]
   patterns: ["\\bcontrol (the )?kriyadot\\b"]

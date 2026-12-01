@@ -43,6 +43,7 @@ import { SessionStore , type CompactionArchiveEntry } from './sessions.js';
 import type { HookBus, ToolAfterPayload, ToolBeforePayload } from './hooks.js';
 import type { BranchSessionResult, IdentifiedMessage, SessionStoreOptions } from './sessions.js';
 import { SkillLoader } from './skills.js';
+import { renderIndexLine } from './skill-tiers.js';
 import { routeModel } from './routing.js';
 import { createSystem1Router } from './system1.js';
 import type { TaskType } from './routing.js';
@@ -1726,19 +1727,22 @@ ${record.priorContext ?? ''}`;
     // configured skills for disclosure (deduped, configured first).
     const effectiveSkills = [...new Set([...bot.skills, ...(sysOpts.extraSkills ?? [])])];
     if (effectiveSkills.length > 0) {
-      // Progressive disclosure: the prompt carries only name+description
-      // summaries (cheap). Full skill content is pulled on demand via the
-      // read_skill tool (see createSkillTools in skills.ts) when the host
-      // wires it into the tool registry.
+      // Tiered disclosure (H1): the prompt carries only the INDEX tier —
+      // one bounded line per skill (name + routing keywords, see
+      // skill-tiers.ts) — instead of name+description summaries, whose
+      // cost is unbounded (descriptions run to 500 chars). Dense
+      // summaries and full content are pulled on demand via the
+      // search_skills / read_skill tools (see createSkillTools in
+      // skills.ts) when the host wires them into the tool registry.
       const summaries: string[] = [];
       for (const name of effectiveSkills) {
         try {
           // P1 #20: bot.id goes to the usability gate — disabled or
           // out-of-scope skills throw SkillNotUsableError and are skipped,
           // so they never reach any bot's prompt.
-          const summary = await this.skills.getSummary(name, bot.id);
-          loadedSkills.push(summary.name);
-          summaries.push(`- ${summary.name}: ${summary.description}`);
+          const index = await this.skills.getIndex(name, bot.id);
+          loadedSkills.push(index.name);
+          summaries.push(renderIndexLine(index));
         } catch {
           // Skill load failure is non-fatal: the turn proceeds without it.
         }
@@ -1747,7 +1751,10 @@ ${record.priorContext ?? ''}`;
         parts.push('\n\n# Available skills\n' + summaries.join('\n'));
         if (this.toolRegistry.has('read_skill')) {
           parts.push(
-            '\nUse the read_skill tool with a skill name to load its full instructions before relying on it.',
+            '\nUse the read_skill tool with a skill name to load its full instructions before relying on it' +
+              (this.toolRegistry.has('search_skills')
+                ? '; use search_skills to find the right skill by intent first.'
+                : '.'),
           );
         }
       }

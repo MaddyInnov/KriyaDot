@@ -1,6 +1,7 @@
 ---
 name: blog-posts
 description: Structure for readable, search-friendly blog posts.
+dense: "Structure for readable, search-friendly blog posts. Sections: Blog Posts Skill. Title — promise one clear takeaway; under 60 chars for search. Hook — first 3 sentences: the problem, why it matters now, what the reader will learn. Structure — one idea per section with descriptive H2s; code or examples every few hundred words for technical posts. Voice — direct, concrete, second person. Cut throat-clearing (\"In today's fast-paced world...\")."
 ---
 
 # Blog Posts Skill

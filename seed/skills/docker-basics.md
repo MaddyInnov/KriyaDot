@@ -1,6 +1,7 @@
 ---
 name: docker-basics
 description: Dockerfile and Compose conventions for reproducible services.
+dense: "Dockerfile and Compose conventions for reproducible services. Sections: Docker Basics Skill. Minimal base — use slim/official images; pin versions (node:22-slim, not node:latest). Layer order — copy dependency manifests first, install, then copy source. Keeps rebuilds fast. Non-root — create and use a non-root user in the image. One process per container — use Compose for multi-service setups. Compose — name services, pin image versions, mount volumes for data"
 ---
 
 # Docker Basics Skill

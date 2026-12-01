@@ -1,6 +1,7 @@
 ---
 name: competitive-analysis
 description: Structured competitor and alternative analysis.
+dense: "Structured competitor and alternative analysis. Sections: Competitive Analysis Skill. Define the job — what is the user hiring this product to do? Compare on that job, not feature count. Pick 3–5 contenders — the obvious leaders plus one dark horse. Compare on a table — price, key strengths, key weaknesses, best-fit user. Same criteria for all. Find the moat — what would be hard to copy? (data, network, brand, integrations)."
 ---
 
 # Competitive Analysis Skill

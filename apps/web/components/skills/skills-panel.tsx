@@ -44,6 +44,18 @@ interface BotDto {
   skills?: string[];
 }
 
+// H3: one append-only version-history entry (content fetched separately).
+interface SkillVersionDto {
+  seq: number;
+  version: string;
+  author: 'human' | 'agent' | 'import';
+  actor?: string;
+  createdAt: string;
+  sha256: string;
+  changelog: string;
+  rollbackOf?: number;
+}
+
 const api = (path: string, init?: RequestInit): Promise<unknown> =>
   authedFetch(path, init).then(async (res) => {
     if (!res.ok) {
@@ -92,6 +104,7 @@ export default function SkillsPanel(): React.ReactElement {
   const [busy, setBusy] = useState('');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [detail, setDetail] = useState<Record<string, string>>({});
+  const [history, setHistory] = useState<Record<string, SkillVersionDto[]>>({});
   // Authoring form
   const [showForm, setShowForm] = useState(false);
   const [fName, setFName] = useState('');
@@ -143,6 +156,34 @@ export default function SkillsPanel(): React.ReactElement {
     [load],
   );
 
+  const loadHistory = useCallback(async (name: string) => {
+    try {
+      const data = (await api(`/api/skills/${encodeURIComponent(name)}/history`)) as {
+        history: SkillVersionDto[];
+      };
+      setHistory((h) => ({ ...h, [name]: data.history ?? [] }));
+    } catch {
+      // History is an audit aid; failing to load it must not break the panel.
+      setHistory((h) => ({ ...h, [name]: [] }));
+    }
+  }, []);
+
+  const rollback = useCallback(
+    async (skillName: string, seq: number, version: string) => {
+      if (!window.confirm(`Roll back "${skillName}" to v${version} (history #${seq})? This adds a NEW version with that content — history is never rewritten.`)) return;
+      await run(`rollback:${skillName}:${seq}`, () =>
+        api(`/api/skills/${encodeURIComponent(skillName)}/rollback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seq }),
+        }),
+        `Skill "${skillName}" rolled back to v${version}.`,
+      );
+      await loadHistory(skillName);
+    },
+    [run, loadHistory],
+  );
+
   const toggleExpand = useCallback(
     async (skill: SkillDto) => {
       if (expanded === skill.name) {
@@ -150,6 +191,7 @@ export default function SkillsPanel(): React.ReactElement {
         return;
       }
       setExpanded(skill.name);
+      if (skill.status !== 'draft') void loadHistory(skill.name);
       if (skill.status === 'draft' && skill.draftContent) {
         setDetail((d) => ({ ...d, [skill.name]: skill.draftContent as string }));
         return;
@@ -166,7 +208,7 @@ export default function SkillsPanel(): React.ReactElement {
         }
       }
     },
-    [expanded, detail],
+    [expanded, detail, loadHistory],
   );
 
   const createSkill = useCallback(async () => {
@@ -319,6 +361,32 @@ export default function SkillsPanel(): React.ReactElement {
         <pre className="code-block" style={{ marginTop: 8, maxHeight: 320, overflow: 'auto' }}>
           {detail[skill.name] ?? 'Loading…'}
         </pre>
+      )}
+      {expanded === skill.name && skill.status !== 'draft' && (
+        <div className="small" style={{ marginTop: 8 }}>
+          <div className="muted" style={{ marginBottom: 4 }}>
+            Version history (append-only — rollbacks add a new version, nothing is rewritten):
+          </div>
+          {(history[skill.name] ?? []).length === 0 && <span className="muted">No versions recorded yet.</span>}
+          {(history[skill.name] ?? []).map((v) => (
+            <div key={v.seq} style={{ display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap', marginBottom: 2 }}>
+              <span>
+                <strong>v{v.version}</strong> <span className="muted">#{v.seq} · {v.author}
+                {v.actor ? ` (${v.actor})` : ''} · {new Date(v.createdAt).toLocaleString()} · sha {v.sha256.slice(0, 8)}</span>
+              </span>
+              <span style={{ flex: 1 }}>{v.changelog}</span>
+              {v.seq !== (history[skill.name] ?? []).length && (
+                <button
+                  className="btn btn-sm"
+                  disabled={!!busy}
+                  onClick={() => void rollback(skill.name, v.seq, v.version)}
+                >
+                  Roll back to this
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
       )}
       {(skill.status === 'active' || skill.status === 'disabled') && bots.length > 0 && (
         <div className="small" style={{ marginTop: 8 }}>

@@ -1,6 +1,7 @@
 ---
 name: sql-helper
-description: SQL patterns: joins, aggregation, window functions, and indexes.
+description: "SQL patterns: joins, aggregation, window functions, and indexes."
+dense: "SQL patterns: joins, aggregation, window functions, and indexes. Sections: SQL Helper Skill. Know your engine — syntax differs (Postgres vs MySQL vs SQLite). Ask which engine before writing non-trivial SQL. Joins — INNER for matches, LEFT to keep the left side; never use implicit comma joins. Aggregation — GROUP BY every non-aggregated select column; filter groups with HAVING, rows with WHERE. Window functions — ROW NUMBER(), LAG(), running totals with"
 ---
 
 # SQL Helper Skill

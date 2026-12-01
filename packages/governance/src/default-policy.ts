@@ -35,7 +35,7 @@ export const DEFAULT_POLICY: Policy = {
   rules: [
     {
       id: 'allow-reads',
-      toolPattern: '^(read_file|list_folder|web_search|web_fetch|read_skill|git_status|git_diff)$',
+      toolPattern: '^(read_file|list_folder|web_search|web_fetch|read_skill|search_skills|git_status|git_diff)$',
       actionClass: 'read',
       effect: 'allow',
       reason: 'Read-only tools are safe to auto-allow',

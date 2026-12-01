@@ -1,6 +1,7 @@
 ---
 name: self-driving
-description: Run the autonomous improvement loop: monitor, schedule follow-ups, delegate research, and fold lessons back into memory.
+description: "Run the autonomous improvement loop: monitor, schedule follow-ups, delegate research, and fold lessons back into memory."
+dense: "Run the autonomous improvement loop: monitor, schedule follow-ups, delegate research, and fold lessons back into memory. Sections: Self-Driving Skill; The loop; Guardrails. Use this skill when the user asks you to \"keep an eye on\" something, work autonomously between check-ins, or run a recurring responsibility without being re-prompted each time. Set up watches. For anything that changes over time, create a monitor with create monitor (name, exact trip condition, interval)."
 ---
 
 # Self-Driving Skill

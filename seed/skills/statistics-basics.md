@@ -1,6 +1,7 @@
 ---
 name: statistics-basics
 description: Core statistics for everyday data work.
+dense: "Core statistics for everyday data work. Sections: Statistics Basics Skill. Center and spread — mean vs median (median resists outliers); report spread (std/IQR) alongside any average. Uncertainty — a point estimate without a confidence interval is a rumor; report n alongside every rate. Correlation ≠ causation — look for confounders before claiming a driver; segment the data to test. Base rates — interpret changes against the base rate; \"doubled\" from"
 ---
 
 # Statistics Basics Skill

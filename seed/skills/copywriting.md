@@ -1,6 +1,7 @@
 ---
 name: copywriting
 description: Headlines, hooks, and CTAs that convert without hype.
+dense: "Headlines, hooks, and CTAs that convert without hype. Sections: Copywriting Skill. Headline first — one clear benefit, under 12 words. Specific beats clever (\"Cut invoice time from 2 hours to 10 minutes\"). Lead with the reader — \"you\" language; name the pain before the One idea per paragraph — short sentences, short paragraphs, scannable Proof over hype — numbers, examples, and specifics. Never claim what you cannot substantiate."
 ---
 
 # Copywriting Skill

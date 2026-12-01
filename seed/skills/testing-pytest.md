@@ -1,6 +1,7 @@
 ---
 name: testing-pytest
-description: pytest patterns: fixtures, parametrization, and test layout.
+description: "pytest patterns: fixtures, parametrization, and test layout."
+dense: "pytest patterns: fixtures, parametrization, and test layout. Sections: Testing with pytest Skill. Layout — tests mirror source: tests/test module.py for src/module.py. Naming — test <behavior <condition , e.g. test parse rejects empty input. Fixtures — share setup via @pytest.fixture; prefer fixtures over inheritance. Parametrize — @pytest.mark.parametrize for input/output tables instead of copy-pasted tests. Isolation — tests must not depend on order; use tmp path for files,"
 ---
 
 # Testing with pytest Skill

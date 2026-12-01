@@ -1,6 +1,7 @@
 ---
 name: coding-assistant
 description: Conventions for coding tasks — inspect before editing, small diffs, run tests.
+dense: "Conventions for coding tasks — inspect before editing, small diffs, run tests. Sections: Coding Assistant Skill. When working on code in the workspace: Read before you write — use read file to inspect the relevant files first. Never guess at APIs; check the code. Small, focused changes — prefer minimal diffs. Explain the plan in one or two sentences before acting."
 ---
 
 # Coding Assistant Skill

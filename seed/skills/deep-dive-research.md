@@ -1,6 +1,7 @@
 ---
 name: deep-dive-research
 description: Structured process for thorough topic research.
+dense: "Structured process for thorough topic research. Sections: Deep-Dive Research Skill. Frame the question — write the exact question and what \"done\" looks like before searching. Breadth first — survey 5–10 sources quickly; map the landscape and the disagreements. Depth second — read the 2–3 best sources fully; follow their citations Synthesize — answer in your own words with a clear structure; separate consensus from open debate."
 ---
 
 # Deep-Dive Research Skill

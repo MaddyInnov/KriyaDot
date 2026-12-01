@@ -15,6 +15,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import matter from 'gray-matter';
+import { parseSkillAssertions } from './skill-assertions.js';
 
 /** Filesystem surface the importer needs. Injectable for tests. */
 export interface ImportFs {
@@ -894,10 +895,34 @@ export function grokBotPreviewItem(result: GrokBotImportResult): ImportPreviewIt
   };
 }
 
-/** Render a KriyaDot skill file (frontmatter format) from an imported skill. */
+/**
+ * Render a KriyaDot skill file (frontmatter format) from an imported skill.
+ *
+ * H4: an `assertions:` block in the SOURCE frontmatter is carried over
+ * (validated through parseSkillAssertions; malformed entries dropped) —
+ * executable preconditions travel with the skill artifact, so an
+ * imported skill's preconditions are enforced by our SkillLoader exactly
+ * like a natively authored skill's. Every other source frontmatter field
+ * is still dropped, as before.
+ */
 export function renderKriyaDotSkill(name: string, description: string, content: string): string {
   const body = content.replace(/^---[\s\S]*?---\s*/, '').trim();
-  return `---\nname: ${name}\ndescription: ${description}\n---\n\n${body}\n`;
+  let assertionsBlock = '';
+  try {
+    const data = matter(content).data as Record<string, unknown>;
+    const { assertions } = parseSkillAssertions(data.assertions);
+    if (assertions.length > 0) {
+      const lines = ['assertions:'];
+      for (const a of assertions) {
+        lines.push(`  - expr: ${JSON.stringify(a.expr)}`);
+        lines.push(`    message: ${JSON.stringify(a.message)}`);
+      }
+      assertionsBlock = `${lines.join('\n')}\n`;
+    }
+  } catch {
+    assertionsBlock = '';
+  }
+  return `---\nname: ${name}\ndescription: ${description}\n${assertionsBlock}---\n\n${body}\n`;
 }
 
 export { SOURCE_DEFS };

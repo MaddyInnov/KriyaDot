@@ -7,6 +7,25 @@ import matter from 'gray-matter';
 import type { SchemaDriftApprovalBroker } from './mcp.js';
 import type { ToolDefinition, TurnValidatorSpec } from './types.js';
 import { parseValidatorSpecs } from './validators.js';
+import {
+  SkillAssertionError,
+  evaluateSkillAssertions,
+  manualAssertionNotice,
+  parseSkillAssertions,
+  type SkillAssertionReport,
+  type SkillAssertionSpec,
+} from './skill-assertions.js';
+import {
+  buildSkillIndex,
+  findSkillSection,
+  generateDenseSummary,
+  listSkillSectionHeadings,
+  rankSkillCandidates,
+  renderIndexLine,
+  type SkillIndexRecord,
+} from './skill-tiers.js';
+
+
 import { expandShellInjections, type ShellInjectionGate, type ShellInjectionRunner } from './dynamic-context.js';
 
 // vitest (Vite 5.4.21) cannot statically resolve the `node:sqlite` specifier,
@@ -67,6 +86,16 @@ export interface LoadedSkill {
   sha256: string;
   /** End-of-turn validators declared in frontmatter (Octomind parity). */
   validators?: TurnValidatorSpec[];
+  /** Executable precondition assertions declared in frontmatter (H4). */
+  assertions?: SkillAssertionSpec[];
+  /**
+   * H4: the assertion evaluation report for THIS load, present when the
+   * skill declares assertions. `overall: 'pass'` is invisible in the
+   * normal flow; 'manual' entries are surfaced (read_skill result /
+   * prepareSkillExecution notice). A 'fail' never reaches here —
+   * loadFull throws SkillAssertionError instead.
+   */
+  assertionReport?: SkillAssertionReport;
   /** Env keys the skill requires (frontmatter `requiredEnv`, #123). */
   requiredEnv?: string[];
   /** Declarative activation rules from frontmatter `activation:` (#163). */
@@ -75,6 +104,14 @@ export interface LoadedSkill {
   invocation?: SkillInvocation;
   /** Execution context (CA-16): 'fork' runs via delegate, isolated. */
   context?: SkillContext;
+  /** Dense-tier summary (H1): stored `dense:` frontmatter or lazily generated. */
+  dense?: string;
+  /**
+   * H1: when this load resolved a single SECTION of the skill, the
+   * section's heading. `content` then carries only that section, while
+   * `sha256` remains the WHOLE-document hash (pinning is whole-doc).
+   */
+  section?: string;
 }
 
 /** A skill skipped at load/activation because required env is missing (#123). */
@@ -145,6 +182,15 @@ export interface SkillLoaderOptions {
    * not-run notes, never to execution.
    */
   dynamicContext?: { gate: ShellInjectionGate; runner: ShellInjectionRunner };
+  /**
+   * H4 audit hook: called with the full assertion report whenever a
+   * load's assertions do NOT all pass (fail or manual). Hosts wire this
+   * to their audit/event sink so a blocked or human-judgement skill load
+   * leaves the same kind of trail as other gates. Passes are not
+   * reported (invisible by design). Never throws into the load path —
+   * hook errors are swallowed.
+   */
+  onSkillAssertion?: (info: { skill: string; report: SkillAssertionReport }) => void;
 }
 
 /** SQLite TOFU pin store for skill content hashes (one row per skill name). */
@@ -194,6 +240,10 @@ interface RawSkill {
   content: string;
   /** End-of-turn validators declared in frontmatter (Octomind parity). */
   validators: TurnValidatorSpec[];
+  /** Executable precondition assertions from frontmatter (H4). */
+  assertions: SkillAssertionSpec[];
+  /** Lint warnings for a malformed `assertions:` block (H4). */
+  assertionWarnings: string[];
   /** Env keys required by frontmatter `requiredEnv` (#123). */
   requiredEnv: string[];
   /** Declarative activation rules from frontmatter `activation:` (#163). */
@@ -202,6 +252,12 @@ interface RawSkill {
   invocation: SkillInvocation;
   /** Execution context (CA-16). */
   context: SkillContext;
+  /** Stored dense-tier summary from frontmatter `dense:` (H1), if any. */
+  dense?: string;
+  /** Declared keywords (frontmatter `keywords:` + `activation.keywords`, H1). */
+  declaredKeywords: string[];
+  /** Declared tags (frontmatter `tags:`, H1). */
+  tags: string[];
 }
 
 /**
@@ -432,10 +488,14 @@ export class SkillLoader {
             description: cached.summary.description,
             content: '',
             validators: [],
+            assertions: [],
+            assertionWarnings: [],
             requiredEnv: cached.requiredEnv,
             activation: { keywords: [], patterns: [], exclude: [] },
             invocation: 'both',
             context: 'inline',
+            declaredKeywords: [],
+            tags: [],
           });
           return cached.summary;
         }
@@ -458,6 +518,85 @@ export class SkillLoader {
     return { name: raw.name, description: raw.description };
   }
 
+  // -------------------------------------------------------------------------
+  // H1: tiered retrieval (index → dense → full/section; see skill-tiers.ts)
+  // -------------------------------------------------------------------------
+
+  /** Origin scope of a skill file: primary dir = 'seed', additional = 'user'. */
+  private scopeOf(name: string): 'seed' | 'user' {
+    const file = this.skillFile(name);
+    if (!file) return 'seed';
+    return file.startsWith(this.skillsDir) ? 'seed' : 'user';
+  }
+
+  private indexForRaw(raw: RawSkill): SkillIndexRecord {
+    return buildSkillIndex({
+      name: raw.name,
+      description: raw.description,
+      content: raw.content,
+      scope: this.scopeOf(raw.name),
+      declaredKeywords: raw.declaredKeywords,
+      tags: raw.tags,
+      ...(raw.dense ? { dense: raw.dense } : {}),
+    });
+  }
+
+  /**
+   * INDEX tier for one skill: the generated routing record (id, scope,
+   * keywords/tags, per-tier token counts, dense summary). Gated exactly
+   * like getSummary — disabled/out-of-scope and env-gated skills throw
+   * SkillNotUsableError, so the index never routes to an unusable skill.
+   */
+  async getIndex(name: string, botId?: string): Promise<SkillIndexRecord> {
+    const raw = this.readSkill(name);
+    this.assertUsable(raw.name, botId);
+    this.assertEnvSatisfied(raw);
+    return this.indexForRaw(raw);
+  }
+
+  /** INDEX tier for every usable skill (the system-prompt surface). */
+  async listIndexes(botId?: string): Promise<SkillIndexRecord[]> {
+    const out: SkillIndexRecord[] = [];
+    for (const name of this.list()) {
+      try {
+        out.push(await this.getIndex(name, botId));
+      } catch (err) {
+        if (!(err instanceof SkillNotUsableError)) throw err;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * DENSE tier for one skill: the stored `dense:` summary when present,
+   * otherwise one generated deterministically on the spot (lazy — no
+   * boot-time migration of pre-H1 skills). Gate-free metadata read like
+   * getValidators; env-gated skills contribute no dense summary.
+   */
+  getDense(name: string): string {
+    const raw = this.readSkill(name);
+    if (this.missingEnv(raw).length > 0) return '';
+    return raw.dense ?? generateDenseSummary(raw);
+  }
+
+  /**
+   * The tiered retrieval flow: index scan → BM25 rank over index+dense
+   * text → the top candidates WITH their dense summaries, so a caller
+   * (model or host) can pick one and pay for exactly one full/section
+   * load. Gated skills never appear as candidates.
+   */
+  async searchSkills(
+    query: string,
+    opts: { topK?: number; botId?: string } = {},
+  ): Promise<Array<{ index: SkillIndexRecord; score: number; dense: string }>> {
+    const indexes = await this.listIndexes(opts.botId);
+    return rankSkillCandidates(query, indexes, { topK: opts.topK }).map((r) => ({
+      index: r.index,
+      score: r.score,
+      dense: r.index.dense,
+    }));
+  }
+
   /** Enforce the usability gate; throws SkillNotUsableError when blocked. */
   private assertUsable(resolvedName: string, botId?: string): void {
     const gate = this.options.usabilityGate;
@@ -477,13 +616,40 @@ export class SkillLoader {
    * The usability gate applies first: disabled/out-of-scope skills throw
    * SkillNotUsableError before any content is returned.
    */
-  async loadFull(name: string, botId?: string): Promise<LoadedSkill> {
+  async loadFull(
+    name: string,
+    botId?: string,
+    opts: { params?: Record<string, unknown>; section?: string } = {},
+  ): Promise<LoadedSkill> {
     const raw = this.readSkill(name);
     this.assertUsable(raw.name, botId);
     // #123: env-gated skills are skipped at activation, before pinning
     // or content disclosure — a missing key is a skip, not a call-time
     // failure inside the skill's workflow.
     this.assertEnvSatisfied(raw);
+    // H4: executable assertions — the skill's declared preconditions are
+    // evaluated against the invocation parameters BEFORE the procedure
+    // (content) is disclosed. FAIL throws SkillAssertionError (the skill
+    // does not proceed; the assertion messages are the loud reason).
+    // MANUAL loads proceed, but the report rides on the LoadedSkill so
+    // every surfacing path (read_skill result, prepareSkillExecution)
+    // shows the unchecked preconditions — never silent. PASS is
+    // invisible. This is the skill-artifact layer; the verified-plans
+    // gate (plan-verifier.ts) is untouched and still runs at plan time.
+    let assertionReport: SkillAssertionReport | undefined;
+    if (raw.assertions.length > 0) {
+      assertionReport = { skill: raw.name, ...evaluateSkillAssertions(raw.assertions, opts.params ?? {}) };
+      if (assertionReport.overall !== 'pass') {
+        try {
+          this.options.onSkillAssertion?.({ skill: raw.name, report: assertionReport });
+        } catch {
+          // Audit hooks never break the load path.
+        }
+      }
+      if (assertionReport.overall === 'fail') {
+        throw new SkillAssertionError(raw.name, assertionReport);
+      }
+    }
     const sha256 = createHash('sha256').update(raw.content, 'utf8').digest('hex');
     await this.checkPin(raw.name, sha256);
     // CA-16: dynamic context injection — expand !`cmd` markers through
@@ -493,7 +659,33 @@ export class SkillLoader {
     if (content.includes('!`')) {
       content = await expandShellInjections(content, this.options.dynamicContext ?? {});
     }
-    return { ...raw, content, sha256 };
+    // H1 dense tier rides every full load (stored or lazily generated).
+    const dense = raw.dense ?? generateDenseSummary(raw);
+    // H1 node tier: a SECTION load returns only that section's content.
+    // Pinning stays whole-document (the sha256 above is computed over
+    // the full content before extraction, and checkPin ran on it), and
+    // the H4 assertions above evaluated against the whole skill's
+    // invocation either way — a section is a cheaper VIEW of the same
+    // pinned, assertion-checked document, never a separate trust unit.
+    if (opts.section) {
+      const section = findSkillSection(content, opts.section);
+      if (!section || !section.heading) {
+        const available = listSkillSectionHeadings(content);
+        throw new Error(
+          `Skill "${raw.name}" has no section "${opts.section}".` +
+            (available.length > 0 ? ` Available sections: ${available.join('; ')}.` : ' The skill has no headed sections.'),
+        );
+      }
+      return {
+        ...raw,
+        content: section.content,
+        sha256,
+        dense,
+        section: section.heading,
+        ...(assertionReport ? { assertionReport } : {}),
+      };
+    }
+    return { ...raw, content, sha256, dense, ...(assertionReport ? { assertionReport } : {}) };
   }
 
   /**
@@ -501,8 +693,12 @@ export class SkillLoader {
    * applies when a pin store is configured); the returned sha256 is new
    * but purely additive for existing callers.
    */
-  async load(name: string, botId?: string): Promise<LoadedSkill> {
-    return this.loadFull(name, botId);
+  async load(
+    name: string,
+    botId?: string,
+    opts: { params?: Record<string, unknown> } = {},
+  ): Promise<LoadedSkill> {
+    return this.loadFull(name, botId, opts);
   }
 
   private readSkill(name: string): RawSkill {
@@ -524,15 +720,23 @@ export class SkillLoader {
   private readSkillFile(file: string, name: string): RawSkill {
     const parsed = matter(readFileSync(file, 'utf8'));
     const data = parsed.data as Record<string, unknown>;
+    const parsedAssertions = parseSkillAssertions(data.assertions);
+    const activation = parseActivationRules(data.activation);
     return {
       name: typeof data.name === 'string' && data.name ? data.name : name,
       description: typeof data.description === 'string' ? data.description : '',
       content: parsed.content.trim(),
       validators: parseValidatorSpecs(data.validators),
+      assertions: parsedAssertions.assertions,
+      assertionWarnings: parsedAssertions.warnings,
       requiredEnv: parseRequiredEnv(data.requiredEnv),
-      activation: parseActivationRules(data.activation),
+      activation,
       invocation: parseSkillInvocation(data),
       context: parseSkillContext(data),
+      // H1 tiers: the stored dense summary + declared routing keywords.
+      ...(typeof data.dense === 'string' && data.dense.trim() ? { dense: data.dense.trim() } : {}),
+      declaredKeywords: [...parseRequiredEnv(data.keywords), ...activation.keywords],
+      tags: parseRequiredEnv(data.tags),
     };
   }
 
@@ -574,6 +778,37 @@ export class SkillLoader {
       const raw = this.readSkill(name);
       if (this.missingEnv(raw).length > 0) return [];
       return raw.validators;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Assertions a skill declares in frontmatter (`assertions:`, H4),
+   * parsed into specs. Sync + gate-free like getValidators: it reads
+   * declarations only. Env-gated skills (#123) contribute NO assertions
+   * — a skipped skill's preconditions are moot.
+   */
+  getAssertions(name: string): SkillAssertionSpec[] {
+    try {
+      const raw = this.readSkill(name);
+      if (this.missingEnv(raw).length > 0) return [];
+      return raw.assertions;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Lint warnings for a skill's `assertions:` frontmatter block (H4):
+   * malformed entries dropped at parse time are reported here so the
+   * save/load validation path can surface them, consistent with how
+   * sibling frontmatter features degrade (validators skip malformed
+   * entries; activation drops invalid regexes) — except not silently.
+   */
+  getAssertionWarnings(name: string): string[] {
+    try {
+      return this.readSkill(name).assertionWarnings;
     } catch {
       return [];
     }
@@ -741,7 +976,13 @@ export interface PreparedSkillExecution {
 }
 
 export function prepareSkillExecution(skill: LoadedSkill, userRequest: string): PreparedSkillExecution {
-  const body = `Skill: ${skill.name}\n${skill.description ? `${skill.description}\n` : ''}\n${skill.content}`;
+  // H4: manual assertions (preconditions the evaluator could not decide)
+  // are surfaced at the TOP of the prepared execution — the skill
+  // proceeds only with them visible, never silently.
+  const notice = skill.assertionReport ? manualAssertionNotice(skill.assertionReport) : '';
+  const body =
+    `Skill: ${skill.name}\n${skill.description ? `${skill.description}\n` : ''}\n${skill.content}` +
+    (notice ? `\n\n${notice}` : '');
   if (skill.context === 'fork') {
     return {
       mode: 'fork',
@@ -771,15 +1012,40 @@ export function createSkillTools(skillLoader: SkillLoader): ToolDefinition[] {
     {
       name: 'read_skill',
       description:
-        'Read the full content of a skill by name. Skill summaries (name + description) are ' +
-        'listed in your system prompt; call this tool to load a skill\u2019s full instructions ' +
-        'before relying on it.',
+        'Read a skill by name, at one of three tiers (H1). Skill index lines (name + routing ' +
+        'keywords) are listed in your system prompt. Use tier "dense" for a short summary when ' +
+        'you are still deciding, tier "full" (default) for the complete instructions before ' +
+        'relying on a skill, and pass "section" with tier "full" to load only one headed ' +
+        'section of a long skill.',
       parameters: {
         type: 'object',
         properties: {
           name: {
             type: 'string',
-            description: 'Skill name, exactly as shown in the system prompt summaries.',
+            description: 'Skill name, exactly as shown in the system prompt index lines.',
+          },
+          tier: {
+            type: 'string',
+            enum: ['index', 'dense', 'full'],
+            description:
+              'Retrieval tier: "index" = the routing record (keywords + token counts), ' +
+              '"dense" = the short budgeted summary, "full" = the complete instructions (default).',
+          },
+          section: {
+            type: 'string',
+            description:
+              'With tier "full": load only this section (by heading text) instead of the whole ' +
+              'skill. Pinning and assertion checks still cover the whole document.',
+          },
+          params: {
+            type: 'object',
+            description:
+              'The parameters the skill will be invoked with. Skills may declare executable ' +
+              'preconditions (frontmatter `assertions:`) that are checked against these ' +
+              'parameters before the skill loads: a failed assertion blocks the load with ' +
+              'its message; an assertion that cannot be decided is returned as a manual ' +
+              'precondition to verify. Pass the real intended parameters.',
+            additionalProperties: true,
           },
         },
         required: ['name'],
@@ -790,16 +1056,80 @@ export function createSkillTools(skillLoader: SkillLoader): ToolDefinition[] {
         if (typeof name !== 'string' || !name.trim()) {
           throw new Error('read_skill: "name" is required');
         }
+        const tier = args['tier'] === 'index' || args['tier'] === 'dense' ? args['tier'] : 'full';
+        // H1 index/dense tiers: cheap routing reads, gated like summaries
+        // (getIndex throws SkillNotUsableError for unusable skills).
+        if (tier === 'index') {
+          const index = await skillLoader.getIndex(name.trim(), ctx?.botId);
+          return { name: index.name, tier, index };
+        }
+        if (tier === 'dense') {
+          const index = await skillLoader.getIndex(name.trim(), ctx?.botId);
+          return { name: index.name, tier, dense: index.dense, tokens: index.tokens };
+        }
+        const rawParams = args['params'];
+        const params =
+          rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+            ? (rawParams as Record<string, unknown>)
+            : {};
+        const section = typeof args['section'] === 'string' && args['section'].trim() ? args['section'].trim() : undefined;
         // P1 #20: disabled/out-of-scope skills fail closed here too — the
         // usability gate throws SkillNotUsableError before content loads.
-        const skill = await skillLoader.loadFull(name.trim(), ctx?.botId);
+        // H4: a FAILED skill assertion throws SkillAssertionError here —
+        // the tool call fails loudly with the assertion's message and no
+        // skill content is returned.
+        const skill = await skillLoader.loadFull(name.trim(), ctx?.botId, { params, ...(section ? { section } : {}) });
+        const manual = skill.assertionReport?.results.filter((r) => r.outcome === 'manual') ?? [];
         return {
           name: skill.name,
           description: skill.description,
           content: skill.content,
           sha256: skill.sha256,
+          ...(skill.section ? { section: skill.section } : {}),
           // Pack resource catalog (#162): empty for single-file skills.
           resources: skillLoader.getResourceCatalog(skill.name),
+          // H4: manual preconditions ride the result so the model must
+          // reckon with them; passing assertions stay invisible.
+          ...(manual.length > 0
+            ? {
+                manualAssertions: manual,
+                notice: manualAssertionNotice(skill.assertionReport!),
+              }
+            : {}),
+        };
+      },
+    },
+    {
+      name: 'search_skills',
+      description:
+        'Search the skill library by intent (H1 tiered retrieval). Returns the top candidate ' +
+        'skills ranked over their index + dense summaries, each WITH its dense summary, so you ' +
+        'can pick the right skill before paying for a full read_skill load.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'What you need to do, in natural language.' },
+          topK: { type: 'number', description: 'How many candidates to return (default 3).' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      handler: async (args, ctx) => {
+        const query = args['query'];
+        if (typeof query !== 'string' || !query.trim()) {
+          throw new Error('search_skills: "query" is required');
+        }
+        const topK = typeof args['topK'] === 'number' && args['topK'] > 0 ? Math.min(10, Math.floor(args['topK'])) : undefined;
+        const hits = await skillLoader.searchSkills(query.trim(), { topK, botId: ctx?.botId });
+        return {
+          query: query.trim(),
+          candidates: hits.map((h) => ({
+            name: h.index.name,
+            score: Math.round(h.score * 1000) / 1000,
+            keywords: h.index.keywords,
+            dense: h.dense,
+            tokens: h.index.tokens,
+          })),
         };
       },
     },

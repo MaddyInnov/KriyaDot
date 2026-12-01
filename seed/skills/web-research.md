@@ -1,6 +1,7 @@
 ---
 name: web-research
 description: How to research a topic on the web — search strategy, source triangulation, and citation format.
+dense: "How to research a topic on the web — search strategy, source triangulation, and citation format. Sections: Web Research Skill. When the user asks you to research something: Search broadly first — use web search with 2–3 different phrasings of the question. Triangulate — open the 2–3 most credible results with web fetch. Prefer primary sources (docs, official blogs, papers) over aggregators."
 ---
 
 # Web Research Skill

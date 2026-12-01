@@ -1,6 +1,7 @@
 ---
 name: python-packaging
-description: Modern Python packaging: pyproject.toml, venvs, and publishing.
+description: "Modern Python packaging: pyproject.toml, venvs, and publishing."
+dense: "Modern Python packaging: pyproject.toml, venvs, and publishing. Sections: Python Packaging Skill. Project layout — pyproject.toml at the root; source under src/<pkg /. Metadata — name, version, description, requires-python, license, and dependencies with version bounds in pyproject.toml. Environments — one venv per project (python -m venv .venv); never install into the system Python. Locking — commit a lock file (uv.lock or requirements.txt) so builds"
 ---
 
 # Python Packaging Skill

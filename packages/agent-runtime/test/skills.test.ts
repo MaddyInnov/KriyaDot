@@ -159,8 +159,11 @@ describe('createSkillTools', () => {
   it('exposes a read_skill tool that loads full content on demand', async () => {
     const loader = new SkillLoader(await makeSkillsDir());
     const tools = createSkillTools(loader);
-    expect(tools).toHaveLength(1);
+    // H1: createSkillTools also exposes search_skills (tiered retrieval);
+    // read_skill stays first.
+    expect(tools).toHaveLength(2);
     expect(tools[0]?.name).toBe('read_skill');
+    expect(tools[1]?.name).toBe('search_skills');
     const result = (await tools[0]!.handler({ name: 'demo' }, { sessionId: 's', botId: 'b' })) as {
       name: string;
       content: string;

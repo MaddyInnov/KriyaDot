@@ -1,6 +1,7 @@
 ---
 name: shell-scripting
 description: Safe, readable bash scripts.
+dense: "Safe, readable bash scripts. Sections: Shell Scripting Skill. Strict mode — start every script with set -euo pipefail. Quote everything — \"$var\", never bare $var; use arrays for argument lists. Fail loudly — check exit codes of critical commands; die() helper for fatal errors with a message. Idempotency — scripts should be safe to re-run; use mkdir -p, check-before-create. No rm -rf with variables — guard: : \"${DIR:?}\" before any destructive command; never rm -rf / patterns."
 ---
 
 # Shell Scripting Skill

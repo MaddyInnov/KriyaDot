@@ -1,6 +1,7 @@
 ---
 name: data-analysis
-description: End-to-end analysis workflow: question, explore, model, report.
+description: "End-to-end analysis workflow: question, explore, model, report."
+dense: "End-to-end analysis workflow: question, explore, model, report. Sections: Data Analysis Skill. Question first — write the business question and the decision it will inform before touching data. Profile the data — shape, dtypes, missingness, duplicates, value ranges. df.info(), df.describe(), df.isna().sum(). Explore visually — distributions and relationships before modeling; outliers are findings, not noise (until proven otherwise)."
 ---
 
 # Data Analysis Skill

@@ -1,6 +1,7 @@
 ---
 name: debugging-method
-description: Systematic debugging: reproduce, isolate, hypothesize, verify.
+description: "Systematic debugging: reproduce, isolate, hypothesize, verify."
+dense: "Systematic debugging: reproduce, isolate, hypothesize, verify. Sections: Debugging Method Skill. Reproduce first — write the smallest script/command that triggers the bug reliably. No reproduction, no fix. Read the error — the full message and stack trace, top to bottom. The answer is usually in the first 5 lines. Bisect — narrow the scope: comment out halves, toggle inputs, check the last change that worked. Hypothesize, then test — state the theory before changing code;"
 ---
 
 # Debugging Method Skill

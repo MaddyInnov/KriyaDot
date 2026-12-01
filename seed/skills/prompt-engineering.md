@@ -1,6 +1,7 @@
 ---
 name: prompt-engineering
 description: Patterns for reliable, high-quality model outputs.
+dense: "Patterns for reliable, high-quality model outputs. Sections: Prompt Engineering Skill. Role + task + format — every prompt names the role, the exact task, and the output format. Examples beat adjectives — show one good input/output pair instead of saying \"high quality\". Constraints — length limits, structure, and what to avoid (\"no hype\", \"cite sources\"). Decompose — hard tasks become pipelines: draft → critique → revise, not one giant prompt."
 ---
 
 # Prompt Engineering Skill

@@ -1,6 +1,7 @@
 ---
 name: teach-by-recording
 description: Turn a recorded task demonstration into an editable, approval-gated workflow.
+dense: "Turn a recorded task demonstration into an editable, approval-gated workflow. Sections: Teach by Recording Skill. Convert a captured demonstration (terminal recording, browser replay, or step log) into a workflow graph the user can review before it ever runs. Capture — record the demonstration as an ordered step list: each step keeps its action, target, and observed result. Never invent steps that were not demonstrated."
 ---
 
 # Teach by Recording Skill

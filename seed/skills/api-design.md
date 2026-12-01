@@ -1,6 +1,7 @@
 ---
 name: api-design
-description: REST API design conventions: resources, status codes, versioning.
+description: "REST API design conventions: resources, status codes, versioning."
+dense: "REST API design conventions: resources, status codes, versioning. Sections: API Design Skill. Resources, not verbs — GET /orders/{id}, not GET /getOrder. Use plural nouns. Status codes — 200 ok, 201 created, 204 no content, 400 bad request, 401 unauthenticated, 403 forbidden, 404 not found, 409 conflict, 422 validation failed, 500 server error. Consistency — one error envelope everywhere ({ \"error\": \"...\" }); ISO-8601 timestamps; snake case or camelCase — pick one."
 ---
 
 # API Design Skill

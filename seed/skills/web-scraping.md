@@ -1,6 +1,7 @@
 ---
 name: web-scraping
 description: Ethical, robust web scraping patterns.
+dense: "Ethical, robust web scraping patterns. Sections: Web Scraping Skill. Respect the site — read robots.txt and the terms of service; use official APIs when they exist. Be gentle — rate-limit requests, set a descriptive User-Agent, cache aggressively; never hammer a small site. Parse defensively — select by stable attributes, not brittle full XPaths; expect layout changes and fail with a clear error. Handle the dynamic — check if content is server-rendered first"
 ---
 
 # Web Scraping Skill
