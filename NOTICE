@@ -17,3 +17,15 @@ permissions and limitations under the License.
 This product includes third-party software components. The copyright
 notices and license terms of those components are preserved in their
 respective files and notices.
+
+Design attributions
+-------------------
+Several KriyaDot subsystems are original TypeScript implementations
+whose DESIGNS were adapted from the Hachi project by OpenGigantic
+(https://github.com/OpenGigantic/hachi), licensed under the Apache
+License, Version 2.0: the always-on spend safety ceiling, tiered
+skill-content retrieval, tamper-proof skill version history,
+skill-embedded executable assertions, file checkpoints, eval replay
+as a CI gate, mechanical layer contracts, and the doctor repair
+mode. No Hachi code is included; the adapted modules also carry
+this credit in their file headers.
