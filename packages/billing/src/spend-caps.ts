@@ -5,8 +5,20 @@
 //   - global: account-wide spend across all bots
 //   - bot:    per-bot spend
 //
-// Unset = unlimited. Caps are calendar-local (day = local calendar day,
-// month = local calendar month), matching the cost dashboard's conventions.
+// H2 (Hachi parity): unset NO LONGER means unlimited for the global
+// daily window. When the user has configured no global daily cap, a
+// documented DEFAULT daily cap applies (DEFAULT_DAILY_CAP_CENTS via
+// effectiveSpendCaps / SpendCapStore.getEffectiveConfig) so the default
+// install is protected; setting any explicit global daily cap replaces
+// the default, and KRIYADOT_DEFAULT_DAILY_CAP_CENTS=0 disables it
+// deliberately. Monthly and per-bot windows remain opt-in (null =
+// unlimited), as before.
+//
+// Day bucketing is UTC (H2 fix): periodBounds('day') uses the UTC
+// calendar day. The previous local-time bucketing was Hachi's BB-56
+// bug — a 23:45 IST turn split across two ledger days — and made the
+// enforced window depend on the host timezone. Month bucketing stays
+// calendar-local, matching the cost dashboard's monthly conventions.
 //
 // Enforcement is a hard stop, not advisory: the API builds a per-turn gate
 // from this store plus the CostTracker ledger (the append-only record of
@@ -63,6 +75,8 @@ export interface SpendCapStatus {
   exceeded: boolean;
   periodStart: number;
   periodEnd: number;
+  /** H2: true when this cap is the enforced default, not user-configured. */
+  isDefault?: boolean;
 }
 
 export interface SpendCheckResult {
@@ -93,6 +107,12 @@ export function startOfLocalDay(ts: number): number {
   return d.getTime();
 }
 
+/** Start of the UTC calendar day containing ts (H2: daily caps bucket on UTC). */
+export function startOfUtcDay(ts: number): number {
+  const d = new Date(ts);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
 export function startOfLocalMonth(ts: number): number {
   const d = new Date(ts);
   d.setDate(1);
@@ -106,13 +126,76 @@ export function startOfNextLocalMonth(ts: number): number {
   return d.getTime();
 }
 
-/** [inclusive start, exclusive end] of the cap period containing ts. */
+/** [inclusive start, exclusive end] of the cap period containing ts.
+ * Day = UTC calendar day (H2/BB-56 fix); month = local calendar month. */
 export function periodBounds(period: SpendCapPeriod, ts: number): { start: number; end: number } {
   if (period === 'day') {
-    const start = startOfLocalDay(ts);
+    const start = startOfUtcDay(ts);
     return { start, end: start + 24 * 60 * 60 * 1000 };
   }
   return { start: startOfLocalMonth(ts), end: startOfNextLocalMonth(ts) };
+}
+
+// ---- H2: enforced daily-ledger default ------------------------------------
+
+/**
+ * Default global daily cap (USD cents = $10.00/day) applied when the
+ * user has configured NO global daily cap. Derivation: the codebase's
+ * own worked examples and tests treat $5/day as a plausible personal
+ * cap; $10 is twice that — a heavy day of frontier-model chat fits
+ * under it, while a runaway loop on a default install is bounded to
+ * $10/day instead of unbounded. It is a guardrail, not a budget:
+ * users set explicit caps (which replace it) for real budgeting.
+ * Design adapted from OpenGigantic/hachi (Apache-2.0), whose daily
+ * ledger is enforced by default rather than opt-in.
+ */
+export const DEFAULT_DAILY_CAP_CENTS = 1000;
+
+/** Env var overriding the default daily cap; `0` disables it deliberately. */
+export const DEFAULT_DAILY_CAP_ENV = 'KRIYADOT_DEFAULT_DAILY_CAP_CENTS';
+
+/**
+ * The default daily cap from the environment: unset/invalid → the
+ * built-in default; a positive integer → that value; `0` → null
+ * (deliberately disabled — the only way to run without a daily cap).
+ */
+export function defaultDailyCapCentsFromEnv(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env[DEFAULT_DAILY_CAP_ENV];
+  if (raw === undefined || raw.trim() === '') return DEFAULT_DAILY_CAP_CENTS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) return DEFAULT_DAILY_CAP_CENTS;
+  return n === 0 ? null : n;
+}
+
+export interface EffectiveSpendCaps {
+  caps: SpendCapConfig;
+  /** True when the global daily cap came from the H2 default, not user config. */
+  globalDailyIsDefault: boolean;
+  /** The default that would apply (null when deliberately disabled via env). */
+  defaultDailyCapCents: number | null;
+}
+
+/**
+ * The caps that actually ENFORCE: the user's config, with the default
+ * global daily cap filled in when (and only when) the user configured
+ * no global daily cap. Pure — the store method below is a thin wrapper.
+ */
+export function effectiveSpendCaps(
+  config: SpendCapConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): EffectiveSpendCaps {
+  const defaultDailyCapCents = defaultDailyCapCentsFromEnv(env);
+  if (config.global.dailyCents !== null || defaultDailyCapCents === null) {
+    return { caps: config, globalDailyIsDefault: false, defaultDailyCapCents };
+  }
+  return {
+    caps: {
+      global: { ...config.global, dailyCents: defaultDailyCapCents },
+      bots: config.bots,
+    },
+    globalDailyIsDefault: true,
+    defaultDailyCapCents,
+  };
 }
 
 function requireScope(v: unknown): SpendCapScope {
@@ -184,6 +267,16 @@ export class SpendCapStore {
   clearBotCaps(botId: string): void {
     const id = requireBotId(botId);
     this.db.prepare(`DELETE FROM spend_caps WHERE scope = 'bot' AND scope_id = ?`).run(id);
+  }
+
+  /**
+   * H2: the ENFORCED configuration — getConfig() with the default
+   * global daily cap filled in when the user configured none. The
+   * gate and the Usage & costs surface use this; getConfig() stays
+   * the raw user configuration.
+   */
+  getEffectiveConfig(env: NodeJS.ProcessEnv = process.env): EffectiveSpendCaps {
+    return effectiveSpendCaps(this.getConfig(), env);
   }
 
   /** Full cap configuration (nulls = unlimited). */
@@ -262,6 +355,8 @@ export function spendCapStatuses(opts: {
   caps: SpendCapConfig;
   spentLookup: SpendLookup;
   now?: number;
+  /** H2: mark the global daily status as an enforced default. */
+  globalDailyIsDefault?: boolean;
 }): SpendCapStatus[] {
   const { caps, spentLookup } = opts;
   const now = opts.now ?? Date.now();
@@ -279,6 +374,7 @@ export function spendCapStatuses(opts: {
       exceeded: spentCents >= capCents,
       periodStart: start,
       periodEnd: end,
+      ...(opts.globalDailyIsDefault && scope === 'global' && period === 'day' ? { isDefault: true } : {}),
     });
   };
   one('global', null, 'day', caps.global.dailyCents);

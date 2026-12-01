@@ -51,7 +51,10 @@ export function makeSpendCapGate(
     let result;
     try {
       result = checkSpendCaps({
-        caps: spendCapStore.getConfig(),
+        // H2: enforce the EFFECTIVE caps — when the user configured no
+        // global daily cap, the documented default daily cap applies,
+        // so a default install is protected by the daily ledger.
+        caps: spendCapStore.getEffectiveConfig().caps,
         botId,
         estimatedAdditionalCents: reservedCents + est,
         spentLookup: (since, until, b) => costTracker.spentCents({ since, until, botId: b }),

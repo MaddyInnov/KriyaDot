@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // `kriyadot doctor` and `kriyadot service …` command implementations
-// (A14). Split from commands.ts like bridge-commands.ts / tap-commands.ts
-// so the operations surface stays unit-testable with the fake API.
+// (A14; doctor repair mode added by H9). Split from commands.ts like
+// bridge-commands.ts / tap-commands.ts so the operations surface stays
+// unit-testable with the fake API.
 import { flagBool, flagString } from './args.js';
 import type { ParsedArgs } from './args.js';
 import type { CommandDeps } from './commands.js';
@@ -49,34 +50,119 @@ export function renderDoctorReport(report: DoctorReportShape): string {
   return lines.join('\n');
 }
 
+/** Mirror of apps/api doctor.ts DoctorFixResult (H9 wire contract). */
+export interface DoctorFixResultShape {
+  checkId: string;
+  label: string;
+  outcome: 'fixed' | 'would-fix' | 'failed' | 'not-fixable';
+  problem: string;
+  action: string;
+}
+
+/** Mirror of apps/api doctor.ts DoctorFixReport (H9 wire contract). */
+export interface DoctorFixReportShape {
+  dryRun: boolean;
+  before: DoctorReportShape;
+  fixes: DoctorFixResultShape[];
+  after: DoctorReportShape;
+}
+
+/** Render the per-finding repair outcomes of a fix run, one line each. */
+export function renderDoctorFixes(fixReport: DoctorFixReportShape): string {
+  const lines: string[] = [fixReport.dryRun ? 'Repairs (dry run — nothing was changed):' : 'Repairs:'];
+  if (fixReport.fixes.length === 0) lines.push('  Nothing to repair — every check was ok.');
+  for (const f of fixReport.fixes) {
+    const tag =
+      f.outcome === 'fixed' ? 'FIXED' : f.outcome === 'would-fix' ? 'WOULD FIX' : f.outcome === 'failed' ? 'FAILED' : 'MANUAL';
+    lines.push(`  ${tag.padEnd(9)}  ${f.label} — ${f.action}`);
+  }
+  if (fixReport.dryRun) {
+    lines.push('Dry run — nothing was changed. Re-run with --fix (without --dry-run) to apply the repairs marked WOULD FIX.');
+  } else {
+    const a = fixReport.after;
+    lines.push(
+      `After repairs: ${a.overall.toUpperCase()} — ${a.counts.fail} failing, ${a.counts.warn} warning(s), ${a.counts.ok} ok.`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** The one-FAIL-line report used when the server cannot be reached at all. */
+function unreachableDoctorReport(deps: CommandDeps, err: unknown): DoctorReportShape {
+  return {
+    at: Date.now(),
+    overall: 'fail',
+    exitCode: 1,
+    counts: { ok: 0, warn: 0, fail: 1 },
+    checks: [
+      {
+        id: 'server-reachable',
+        label: 'Server reachable',
+        status: 'fail',
+        detail: `Cannot reach the KriyaDot server at ${deps.cfg.apiUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'Start the server (kriyadot serve, the desktop app, or your OS service), then run doctor again — the remaining checks run inside the server.',
+      },
+    ],
+  };
+}
+
 /**
  * `kriyadot doctor [--json]` — fetch the server's doctor report and
  * render it. Exit 1 exactly when the report contains a FAIL (warnings
  * never fail). When the server is unreachable, doctor still answers:
  * one FAIL line for reachability itself, exit 1.
+ *
+ * `kriyadot doctor --fix [--dry-run]` (H9) — the repair mode. The CLI
+ * stays a thin client: it POSTs to the server's doctor fix route
+ * (same auth as the diagnosis route) and renders the before report,
+ * each repair outcome, and the after summary. --dry-run (with or
+ * without --fix) previews the repairs and changes nothing. Exit code
+ * comes from the AFTER report: repairs that clear the last FAIL exit
+ * 0; anything still failing exits 1. With no --fix/--dry-run the
+ * behaviour is exactly the A14 diagnosis above.
  */
 export async function runDoctorCommand(deps: CommandDeps, p: ParsedArgs): Promise<number> {
   const json = p.global.format === 'json' || flagBool(p.flags, 'json');
+  const fixMode = flagBool(p.flags, 'fix') || flagBool(p.flags, 'dry-run');
+  if (fixMode) {
+    const dryRun = flagBool(p.flags, 'dry-run');
+    let fixReport: DoctorFixReportShape;
+    try {
+      const res = await deps.api.request<{ ok: boolean } & DoctorFixReportShape>('/doctor/fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun }),
+      });
+      fixReport = { dryRun: res.dryRun, before: res.before, fixes: res.fixes, after: res.after };
+    } catch (err) {
+      // No server, no repairs — the same plain FAIL answer as diagnosis.
+      const report = unreachableDoctorReport(deps, err);
+      if (json) {
+        printJson(deps, report);
+      } else {
+        out(deps, `KriyaDot doctor — ${new Date(report.at).toISOString()}\n`);
+        out(deps, `${renderDoctorReport(report)}\n`);
+      }
+      return EXIT_ERROR;
+    }
+    if (json) {
+      printJson(deps, fixReport);
+    } else {
+      out(
+        deps,
+        `KriyaDot doctor — ${new Date(fixReport.before.at).toISOString()}${dryRun ? ' (repair preview)' : ' (repairs)'}\n`,
+      );
+      out(deps, `${renderDoctorReport(fixReport.before)}\n`);
+      out(deps, `${renderDoctorFixes(fixReport)}\n`);
+    }
+    return fixReport.after.exitCode === 1 ? EXIT_ERROR : 0;
+  }
   let report: DoctorReportShape;
   try {
     const res = await deps.api.request<{ ok: boolean; report: DoctorReportShape }>('/doctor');
     report = res.report;
   } catch (err) {
-    report = {
-      at: Date.now(),
-      overall: 'fail',
-      exitCode: 1,
-      counts: { ok: 0, warn: 0, fail: 1 },
-      checks: [
-        {
-          id: 'server-reachable',
-          label: 'Server reachable',
-          status: 'fail',
-          detail: `Cannot reach the KriyaDot server at ${deps.cfg.apiUrl}: ${err instanceof Error ? err.message : String(err)}`,
-          fix: 'Start the server (kriyadot serve, the desktop app, or your OS service), then run doctor again — the remaining checks run inside the server.',
-        },
-      ],
-    };
+    report = unreachableDoctorReport(deps, err);
   }
   if (json) {
     printJson(deps, report);

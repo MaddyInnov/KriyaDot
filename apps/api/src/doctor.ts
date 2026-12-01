@@ -14,10 +14,16 @@
 //   when anything FAILS (warnings never fail the run).
 //
 // DESIGN RULES (deliberate, do not "improve" away)
-//   - Doctor REPORTS, it never fixes. No check writes, deletes, repairs,
-//     re-probes destructively, or changes a setting. (The one apparent
-//     exception — bridge identity probes spawn `--version` — is the
-//     existing A8 read-only probe, cached by path+size+mtime.)
+//   - Diagnosis REPORTS, it never fixes. No check writes, deletes,
+//     repairs, re-probes destructively, or changes a setting. (The one
+//     apparent exception — bridge identity probes spawn `--version` —
+//     is the existing A8 read-only probe, cached by path+size+mtime.)
+//   - Repair is a SEPARATE, explicitly-invoked path (H9, below):
+//     runDoctorFix() first runs the unchanged diagnosis, then applies
+//     only the repairs registered as safely auto-fixable, then re-runs
+//     the diagnosis so the caller sees the post-repair truth. The
+//     default report — and the CLI's default output — are byte-for-byte
+//     what A14 shipped; nothing repairs unless the operator asked.
 //   - Every subsystem check REUSES the machinery that subsystem already
 //     ships: the self snapshot is B3's getSelfSnapshot() contract (no
 //     re-implemented pressure sampling), bridge lines come from A8's
@@ -35,11 +41,14 @@
 //
 // SURFACES
 //   - GET /api/doctor (doctor-routes.ts) returns the report as JSON.
+//   - POST /api/doctor/fix (H9) runs the repair path: body
+//     { dryRun?: boolean } → { dryRun, before, fixes, after }.
 //   - `kriyadot doctor [--json]` (packages/cli) renders the same report
-//     and maps fail → exit 1. The report shape below is the contract
+//     and maps fail → exit 1; `kriyadot doctor --fix [--dry-run]`
+//     drives the repair path. The report shape below is the contract
 //     both consume; the CLI must not re-derive statuses.
 
-import { accessSync, constants, existsSync, statfsSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, statfsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ALL_CLI_BRIDGE_IDS,
@@ -475,5 +484,385 @@ export function formatDoctorReport(report: DoctorReport): string {
   lines.push(
     `Result: ${report.overall.toUpperCase()} — ${report.counts.fail} failing, ${report.counts.warn} warning(s), ${report.counts.ok} ok.`,
   );
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Repair mode (H9) — `doctor --fix`
+//
+// Design adapted from OpenGigantic/hachi (Apache-2.0): Hachi's doctor
+// pairs diagnosis with a repair mode; KriyaDot's A14 doctor stopped at
+// diagnosis. The repair posture here follows the dry-run-first rule our
+// own service installer already uses (service install/uninstall print
+// the plan and change nothing without an explicit go-ahead):
+//
+//   - Repairs run ONLY when explicitly invoked (CLI --fix → POST
+//     /api/doctor/fix). The default diagnosis above is untouched.
+//   - Every finding is classified below, in code, as safely auto-fixable
+//     or diagnose-only. A finding is fixable ONLY when its repair is a
+//     mechanical, reversible-in-effect operation on KriyaDot's own
+//     state with no judgement call: creating our missing data
+//     directory, restoring write permission on that same directory, and
+//     revoking PC folder grants whose folder no longer exists (they
+//     grant nothing while the folder is gone, and revoking one deletes
+//     no user content — only the stale grant row).
+//   - Everything involving credentials (bridge sign-ins, provider
+//     keys), external installs, deliberate operator settings (resource
+//     guard off, sandbox disabled by host env), platform limits (no
+//     sandbox backend, low disk — freeing space would mean deleting
+//     user content), or transient runtime state (pressure, shedding)
+//     stays diagnose-only: the fix run reports it as not-fixable WITH
+//     the check's own printed instruction, and never attempts it.
+//   - --dry-run reports what WOULD change and changes nothing: fix
+//     handlers receive dryRun and must not mutate in that mode.
+//   - Nothing destructive: no user content is ever deleted. The only
+//     removal anywhere in this section is the stale grant rows above.
+// ---------------------------------------------------------------------------
+
+export type DoctorFixOutcome = 'fixed' | 'would-fix' | 'failed' | 'not-fixable';
+
+export interface DoctorFixResult {
+  checkId: string;
+  label: string;
+  outcome: DoctorFixOutcome;
+  /** The finding, in the check's own words — what was wrong. */
+  problem: string;
+  /** What was done, what would be done, or why nothing was done. */
+  action: string;
+}
+
+export interface DoctorFixReport {
+  dryRun: boolean;
+  /** The diagnosis the repairs were based on. */
+  before: DoctorReport;
+  /** One entry per non-ok check in `before`, in report order. */
+  fixes: DoctorFixResult[];
+  /** Post-repair diagnosis. On a dry run nothing changed, so this IS `before`. */
+  after: DoctorReport;
+}
+
+export interface DoctorFixClassification {
+  fixable: boolean;
+  /** Why this finding class is (or is not) safe to repair automatically. */
+  rationale: string;
+}
+
+/**
+ * The finding-by-finding classification, in code (the H9 item log
+ * carries the same table for humans). Keyed by check id; bridge checks
+ * are classified by their `bridge-` prefix in doctorFixClassification().
+ * A check id with no entry and no handler is diagnose-only by default —
+ * new checks never become repairable by accident.
+ */
+export const DOCTOR_FIX_CLASSIFICATION: Readonly<Record<string, DoctorFixClassification>> = {
+  'server-self': {
+    fixable: false,
+    rationale:
+      'Resource pressure is transient runtime state, not broken state — there is nothing to repair; it clears when load drops.',
+  },
+  'data-dir': {
+    fixable: true,
+    rationale:
+      'A missing data directory is safely created, and write permission on our own data directory is safely restored (mode 0755, then re-verified). Low-disk variants of this check are NOT repaired — freeing space would mean deleting user content.',
+  },
+  providers: {
+    fixable: false,
+    rationale:
+      'Configuring a provider means supplying a credential, which is always the user\u2019s decision — doctor never invents or writes API keys.',
+  },
+  'pc-access': {
+    fixable: true,
+    rationale:
+      'A grant pointing at a folder that no longer exists grants nothing; revoking the stale row removes no user content and changes no effective access. Grants to existing folders are never touched.',
+  },
+  'plugin-sandbox': {
+    fixable: false,
+    rationale:
+      'A disabled sandbox is a deliberate host configuration (env var), and a missing backend is a platform limit — neither is doctor\u2019s to override or install around.',
+  },
+  'resource-guard': {
+    fixable: false,
+    rationale:
+      'A disabled guard is an explicit operator choice (Settings toggle or KRIYADOT_RESOURCE_GUARD env); silently re-enabling it would override that decision, and shedding/pressure states are transient.',
+  },
+  'server-reachable': {
+    fixable: false,
+    rationale: 'The server is not running, so there is no doctor on the other side to repair anything — start the server first.',
+  },
+};
+
+/** Classification for any check id (bridge-* ids share one rationale). */
+export function doctorFixClassification(checkId: string): DoctorFixClassification {
+  if (checkId.startsWith('bridge-')) {
+    return {
+      fixable: false,
+      rationale:
+        'Bridge findings need the user: installing the real CLI, fixing a pinned path in Settings, or signing in with the CLI\u2019s own command (a credential action) — none is a safe automatic repair.',
+    };
+  }
+  return (
+    DOCTOR_FIX_CLASSIFICATION[checkId] ?? {
+      fixable: false,
+      rationale: 'No repair is registered for this check; it is diagnosis-only.',
+    }
+  );
+}
+
+export interface DoctorFixContext {
+  dataDir: string;
+  host?: DoctorHost;
+  dryRun: boolean;
+}
+
+export interface DoctorFixAttempt {
+  outcome: 'fixed' | 'would-fix' | 'failed';
+  /** What was done / would be done / was attempted, in plain words. */
+  action: string;
+}
+
+/**
+ * A repair handler for one check id. Returns the attempt, or null when
+ * THIS finding is not the safely-repairable variant of its check (e.g.
+ * the data-dir check failing on low disk rather than a missing folder).
+ * Handlers must honour ctx.dryRun by mutating nothing.
+ */
+export type DoctorFixHandler = (check: DoctorCheck, ctx: DoctorFixContext) => DoctorFixAttempt | null;
+
+// --- data-dir repair --------------------------------------------------------
+
+/**
+ * Filesystem probe seam for the data-dir repair, so the permission
+ * branch is unit-testable even where the test process runs as root
+ * (root bypasses mode bits, so a chmod-based fixture cannot reproduce
+ * "not writable" against the real fs there). Production uses the real
+ * probe below.
+ */
+export interface DataDirRepairProbe {
+  exists: (p: string) => boolean;
+  isWritable: (p: string) => boolean;
+  mkdir: (p: string) => void;
+  chmod: (p: string, mode: number) => void;
+}
+
+const realDataDirProbe: DataDirRepairProbe = {
+  exists: (p) => existsSync(p),
+  isWritable: (p) => {
+    try {
+      accessSync(p, constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  mkdir: (p) => {
+    mkdirSync(p, { recursive: true });
+  },
+  chmod: (p, mode) => {
+    chmodSync(p, mode);
+  },
+};
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Repair the two mechanical data-dir findings: a missing directory
+ * (create it) and a directory this process cannot write (restore mode
+ * 0755 — owner rwx, group/other rx — then RE-VERIFY writability; a
+ * chmod that does not restore writability, e.g. foreign ownership or a
+ * read-only mount, is reported as failed, never as fixed). Any other
+ * data-dir finding (low disk) returns null: not this handler's repair.
+ */
+export function fixDataDirFinding(
+  dataDir: string,
+  dryRun: boolean,
+  probe: DataDirRepairProbe = realDataDirProbe,
+): DoctorFixAttempt | null {
+  if (!probe.exists(dataDir)) {
+    if (dryRun) {
+      return { outcome: 'would-fix', action: `Would create the missing data directory ${dataDir}.` };
+    }
+    try {
+      probe.mkdir(dataDir);
+    } catch (err) {
+      return {
+        outcome: 'failed',
+        action: `Tried to create the data directory ${dataDir}, but it failed: ${errText(err)}`,
+      };
+    }
+    return probe.exists(dataDir)
+      ? { outcome: 'fixed', action: `Created the missing data directory ${dataDir}.` }
+      : { outcome: 'failed', action: `Created ${dataDir}, but it still does not exist afterwards — check the parent folder.` };
+  }
+  if (!probe.isWritable(dataDir)) {
+    if (dryRun) {
+      return {
+        outcome: 'would-fix',
+        action: `Would restore write permission on the data directory ${dataDir} (mode 0755).`,
+      };
+    }
+    try {
+      probe.chmod(dataDir, 0o755);
+    } catch (err) {
+      return {
+        outcome: 'failed',
+        action:
+          `Tried to restore write permission on ${dataDir} (mode 0755), but it failed: ${errText(err)} ` +
+          'The folder is likely owned by another user — fix its ownership manually, or move DATA_DIR.',
+      };
+    }
+    return probe.isWritable(dataDir)
+      ? { outcome: 'fixed', action: `Restored write permission on the data directory ${dataDir} (mode 0755).` }
+      : {
+          outcome: 'failed',
+          action:
+            `Set mode 0755 on ${dataDir}, but this process still cannot write to it — it is likely owned by ` +
+            'another user or on a read-only mount. Fix ownership manually, or move DATA_DIR.',
+        };
+  }
+  return null;
+}
+
+// --- pc-access repair -------------------------------------------------------
+
+/**
+ * Repair the stale-grants finding: revoke exactly the grants whose
+ * folder no longer exists. The store is the host's live store when one
+ * is wired; otherwise it is opened only when its file already exists
+ * (mirroring pcAccessCheck — opening a store creates the file, which a
+ * dry run must never do). Grants to existing folders are never touched,
+ * and no folder or file content is ever deleted — only stale grant rows.
+ */
+export function fixPcAccessFinding(
+  dataDir: string,
+  dryRun: boolean,
+  hostStore?: PcAccessStore,
+): DoctorFixAttempt | null {
+  let ownStore: PcAccessStore | null = null;
+  let store: PcAccessStore;
+  if (hostStore) {
+    store = hostStore;
+  } else {
+    if (!existsSync(join(dataDir, 'pc-access.db'))) return null;
+    ownStore = new PcAccessStore(dataDir);
+    store = ownStore;
+  }
+  try {
+    const stale = store.listGrants().filter((g) => !existsSync(g.path));
+    if (stale.length === 0) return null;
+    const names = stale.map((g) => g.path).join(', ');
+    if (dryRun) {
+      return {
+        outcome: 'would-fix',
+        action: `Would revoke ${stale.length} stale folder grant(s) whose folder no longer exists: ${names}.`,
+      };
+    }
+    let revoked = 0;
+    for (const g of stale) {
+      if (store.revokeGrant(g.id)) revoked++;
+    }
+    return revoked === stale.length
+      ? {
+          outcome: 'fixed',
+          action:
+            `Revoked ${revoked} stale folder grant(s) whose folder no longer exists: ${names}. ` +
+            'No files were touched — the folders were already gone, so the grants gave access to nothing.',
+        }
+      : {
+          outcome: 'failed',
+          action:
+            `Revoked ${revoked} of ${stale.length} stale grant(s); the rest could not be removed — ` +
+            'revoke them in Settings → Permissions → PC file access.',
+        };
+  } finally {
+    ownStore?.close();
+  }
+}
+
+/** Production fix handlers, bound to the same deps the diagnosis used. */
+export function defaultDoctorFixHandlers(deps: DoctorDeps): Partial<Record<string, DoctorFixHandler>> {
+  return {
+    'data-dir': (_check, ctx) => fixDataDirFinding(ctx.dataDir, ctx.dryRun),
+    'pc-access': (_check, ctx) => fixPcAccessFinding(ctx.dataDir, ctx.dryRun, ctx.host?.pcAccessStore),
+  };
+}
+
+export interface DoctorFixDeps extends DoctorDeps {
+  /** Fix-handler overrides — tests substitute fakes per check id. */
+  fixes?: Partial<Record<string, DoctorFixHandler>>;
+}
+
+/**
+ * The repair run: diagnose (unchanged runDoctor), attempt the
+ * registered repair for each non-ok check, then diagnose again so
+ * `after` is measured truth rather than the handlers' claims. A
+ * throwing handler degrades to a 'failed' entry, never a crash. On a
+ * dry run handlers mutate nothing and `after` is the same report
+ * object as `before`.
+ */
+export async function runDoctorFix(
+  deps: DoctorFixDeps,
+  opts: { dryRun: boolean },
+): Promise<DoctorFixReport> {
+  const before = await runDoctor(deps);
+  const handlers: Partial<Record<string, DoctorFixHandler>> = {
+    ...defaultDoctorFixHandlers(deps),
+    ...(deps.fixes ?? {}),
+  };
+  const ctx: DoctorFixContext = { dataDir: deps.dataDir, host: deps.host, dryRun: opts.dryRun };
+  const fixes: DoctorFixResult[] = [];
+  for (const check of before.checks) {
+    if (check.status === 'ok') continue;
+    const handler = handlers[check.id];
+    let attempt: DoctorFixAttempt | null = null;
+    if (handler) {
+      try {
+        attempt = handler(check, ctx);
+      } catch (err) {
+        attempt = { outcome: 'failed', action: `The repair itself failed to run: ${errText(err)}` };
+      }
+    }
+    if (attempt) {
+      fixes.push({ checkId: check.id, label: check.label, outcome: attempt.outcome, problem: check.detail, action: attempt.action });
+    } else if (handler) {
+      fixes.push({
+        checkId: check.id,
+        label: check.label,
+        outcome: 'not-fixable',
+        problem: check.detail,
+        action:
+          'This finding is not one of the safely repairable variants of this check, so nothing was changed.' +
+          (check.fix ? ` Suggested fix: ${check.fix}` : ''),
+      });
+    } else {
+      const cls = doctorFixClassification(check.id);
+      fixes.push({
+        checkId: check.id,
+        label: check.label,
+        outcome: 'not-fixable',
+        problem: check.detail,
+        action: cls.rationale + (check.fix ? ` Suggested fix: ${check.fix}` : ''),
+      });
+    }
+  }
+  const after = opts.dryRun ? before : await runDoctor(deps);
+  return { dryRun: opts.dryRun, before, fixes, after };
+}
+
+/** Plain-text rendering of a fix run (server log / debugging; the CLI renders its own). */
+export function formatDoctorFixReport(fixReport: DoctorFixReport): string {
+  const lines = [formatDoctorReport(fixReport.before), fixReport.dryRun ? 'Repairs (dry run — nothing was changed):' : 'Repairs:'];
+  if (fixReport.fixes.length === 0) lines.push('  Nothing to repair — every check was ok.');
+  for (const f of fixReport.fixes) {
+    const tag =
+      f.outcome === 'fixed' ? 'FIXED' : f.outcome === 'would-fix' ? 'WOULD FIX' : f.outcome === 'failed' ? 'FAILED' : 'MANUAL';
+    lines.push(`  ${tag.padEnd(9)}  ${f.label} — ${f.action}`);
+  }
+  if (!fixReport.dryRun) {
+    lines.push(
+      `After repairs: ${fixReport.after.overall.toUpperCase()} — ${fixReport.after.counts.fail} failing, ${fixReport.after.counts.warn} warning(s), ${fixReport.after.counts.ok} ok.`,
+    );
+  }
   return lines.join('\n');
 }

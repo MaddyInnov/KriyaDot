@@ -100,8 +100,10 @@ export type StreamEvent =
   | {
       type: 'spend_cap_reached';
       message: string;
-      /** Which cap tripped: 'spend-cap' (global/per-bot) or 'turn-budget'. */
-      capKind: 'spend-cap' | 'turn-budget';
+      /** Which cap tripped: 'spend-cap' (global/per-bot), 'turn-budget',
+       * 'safety-ceiling' (always-on H2 token ceiling) or 'session-cap'
+       * (per-session H2 token cap). */
+      capKind: 'spend-cap' | 'turn-budget' | 'safety-ceiling' | 'session-cap';
     }
   | { type: 'approval_required'; approvalId: string; call: ToolCall }
   /**

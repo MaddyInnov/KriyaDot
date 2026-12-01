@@ -28,6 +28,16 @@ import {
   resolveApiKey,
 } from './providers/catalog.js';
 import { costOfUsage, priceOfModel } from './pricing.js';
+import {
+  checkCeiling,
+  deriveDelegateSessionCap,
+  formatCeilingMessage,
+  postCallCapKind,
+  projectNextCallTokens,
+  resolveSafetyCeilingTokens,
+  resolveSessionTokenCap,
+  usageTotalTokens,
+} from './safety-ceiling.js';
 import type { TelemetryCollector, TelemetryRunStatus } from './telemetry.js';
 import { SessionStore , type CompactionArchiveEntry } from './sessions.js';
 import type { HookBus, ToolAfterPayload, ToolBeforePayload } from './hooks.js';
@@ -517,6 +527,21 @@ export interface RunTurnOptions {
    */
   maxBudgetUsd?: number;
   /**
+   * Always-on safety ceiling override (Hachi parity H2, safety-ceiling.ts).
+   * Token ceiling enforced pre-flight at session scope EVEN when no
+   * budget/caps are configured anywhere. Unset → env
+   * KRIYADOT_SAFETY_CEILING_TOKENS → default 10,000,000. `0` disables
+   * the ceiling deliberately (the only way to disable it).
+   */
+  safetyCeilingTokens?: number;
+  /**
+   * Per-session token cap (H2). Enforced in-loop pre-flight against the
+   * session's cumulative token total (earlier turns + this turn + the
+   * next call's projection). Unset → the safety ceiling applies at
+   * session scope. `0` → no separate session cap (ceiling still applies).
+   */
+  sessionTokenCap?: number;
+  /**
    * Per-turn sandbox mode override (Codex-style). If set, overrides the
    * bot's configured sandboxMode for this turn only.
    */
@@ -926,6 +951,32 @@ export class AgentRuntime {
    */
   private readonly contextProviders: TurnContextProvider[] = [];
   private defaultSpendCapGateFactory: ((botId: string) => SpendCapGate) | null = null;
+  /**
+   * H2: cumulative token totals per session (across turns), the ledger
+   * the always-on safety ceiling and per-session caps enforce against.
+   * In-memory by design: the ceiling is a runaway-loop guardrail for the
+   * live process, not a billing record (the billing ledger in
+   * @mvp/billing is the durable spend record). Entries expire with the
+   * circuit-breaker TTL so dead sessions do not leak memory.
+   */
+  private readonly sessionTokenTotals = new Map<string, { tokens: number; updatedAt: number }>();
+
+  /** H2: tokens spent by a session so far (all turns, this process). */
+  sessionTokensUsed(sessionId: string): number {
+    return this.sessionTokenTotals.get(sessionId)?.tokens ?? 0;
+  }
+
+  /** H2: drop a session's accumulated token total (session deleted/closed). */
+  clearSessionTokens(sessionId: string): void {
+    this.sessionTokenTotals.delete(sessionId);
+  }
+
+  private sweepSessionTokenTotals(): void {
+    const cutoff = Date.now() - CIRCUIT_STATE_TTL_MS;
+    for (const [id, v] of this.sessionTokenTotals) {
+      if (v.updatedAt < cutoff) this.sessionTokenTotals.delete(id);
+    }
+  }
   private credentialProposer: CredentialProposer | null = null;
   private pcAccessHost: PcAccessHost | null = null;
   /**
@@ -1319,11 +1370,21 @@ export class AgentRuntime {
             this.store.attachWorktree(`bg-${runId}`, iso.info.path);
           } catch { /* attach is best-effort; the record carries the path regardless */ }
         }
+        // H2 per-delegate cap (review row 11): the child run's session
+        // cap is the parent session's REMAINING headroom under its
+        // effective ceiling — a delegate never gets a fresh full
+        // ceiling of its own (see deriveDelegateSessionCap).
+        const parentCeiling = resolveSafetyCeilingTokens({});
+        const delegateCap = deriveDelegateSessionCap({
+          parentSessionTokens: this.sessionTokensUsed(input.originSessionId),
+          parentEffectiveLimit: parentCeiling,
+        });
         await this.runTurn({
           bot: execBot,
           message: input.task,
           sessionId: `bg-${runId}`,
           signal,
+          ...(delegateCap > 0 ? { sessionTokenCap: delegateCap } : {}),
           ...(workspaceOverride ? { workspaceOverride } : {}),
           onEvent: (e) => {
             if (e.type === 'token') content += e.content;
@@ -2223,6 +2284,29 @@ ${record.priorContext ?? ''}`;
     };
     let totalUsage = emptyUsage();
 
+    // ---- H2: always-on safety ceiling + per-session cap state --------
+    // Resolved ONCE per turn: the ceiling applies even when no budget
+    // or spend caps are configured anywhere (that is the point of H2).
+    // Session totals accumulate across turns in this process; the
+    // commit helper is idempotent (delta-based) so calling it after
+    // each provider call and again at turn end never double-counts.
+    this.sweepSessionTokenTotals();
+    const ceilingTokens = resolveSafetyCeilingTokens({ option: opts.safetyCeilingTokens });
+    const sessionCapTokens = resolveSessionTokenCap({ sessionCap: opts.sessionTokenCap, ceilingTokens });
+    const sessionPriorTokens = this.sessionTokensUsed(sessionId);
+    let sessionAccountedTokens = 0;
+    const commitSessionUsage = (): void => {
+      const nowTokens = usageTotalTokens(totalUsage);
+      const delta = nowTokens - sessionAccountedTokens;
+      if (delta === 0) return;
+      sessionAccountedTokens = nowTokens;
+      const prev = this.sessionTokenTotals.get(sessionId);
+      this.sessionTokenTotals.set(sessionId, {
+        tokens: (prev?.tokens ?? sessionPriorTokens) + delta,
+        updatedAt: Date.now(),
+      });
+    };
+
     // ---- Octomind-parity harness state --------------------------------
     // Purpose profiles for this turn (per-turn table wins over the
     // runtime table; env/legacy fallbacks live in resolvePurposeProfile).
@@ -2873,6 +2957,59 @@ ${record.priorContext ?? ''}`;
           where: 'provider.chat',
           iteration,
         });
+        // H2 always-on ceiling + per-session cap: hard stop BEFORE the
+        // provider call, in the same enforcement path as the spend-cap
+        // gate and the per-turn budget — but with NO opt-in: it applies
+        // even when no budget/caps are configured anywhere. Pre-flight
+        // projection = session tokens so far (earlier turns + this
+        // turn) + the next call's worst-case size, so a single call
+        // cannot jump the fence. Refusal is loud (spend_cap_reached
+        // with a distinct capKind) and names the limit + raise path.
+        {
+          let messageChars = 0;
+          for (const m of messages) {
+            if (typeof m.content === 'string') messageChars += m.content.length;
+          }
+          const verdict = checkCeiling({
+            sessionPriorTokens,
+            turnTokens: usageTotalTokens(totalUsage),
+            projectedNextCallTokens: projectNextCallTokens(messageChars),
+            ceilingTokens,
+            sessionCapTokens,
+          });
+          if (!verdict.allowed && verdict.capKind) {
+            const msg = formatCeilingMessage({
+              capKind: verdict.capKind,
+              projectedSessionTokens: verdict.projectedSessionTokens,
+              limitTokens: verdict.effectiveLimit,
+              sessionPriorTokens,
+              turnTokens: usageTotalTokens(totalUsage),
+            });
+            this.audit({
+              type: verdict.capKind === 'safety-ceiling' ? 'turn.safety_ceiling' : 'turn.session_cap',
+              sessionId,
+              botId: ctx.botId,
+              detail: {
+                projectedSessionTokens: verdict.projectedSessionTokens,
+                limitTokens: verdict.effectiveLimit,
+                ceilingTokens,
+                sessionCapTokens,
+                iteration,
+              },
+            });
+            recordTurnFailure('spend_cap_exceeded', msg, {
+              projectedSessionTokens: verdict.projectedSessionTokens,
+              limitTokens: verdict.effectiveLimit,
+              capKind: verdict.capKind,
+            });
+            turnOutcome = mapTurnOutcome({ errored: true });
+            turnError = msg;
+            await emit({ type: 'spend_cap_reached', message: msg, capKind: verdict.capKind });
+            await emit({ type: 'error', message: msg });
+            this.finishTelemetryRun(telRunId, 'interrupted', totalUsage, providerId, model, telIterations);
+            return totalUsage;
+          }
+        }
         // Spend-cap enforcement (OpenMausBot parity P1 #21): hard stop
         // BEFORE the provider call. The host gate checks global + per-bot
         // daily/monthly caps against the usage ledger; a deny (or a
@@ -3333,6 +3470,44 @@ ${record.priorContext ?? ''}`;
             recordTurnFailure('budget_exceeded', msg, { cost, cap: opts.maxBudgetUsd });
             turnOutcome = mapTurnOutcome({ errored: true });
             turnError = msg;
+            await emit({ type: 'error', message: msg });
+            this.finishTelemetryRun(telRunId, 'interrupted', totalUsage, providerId, model, telIterations);
+            return totalUsage;
+          }
+        }
+
+        // H2 post-call backstop: the pre-flight projection uses a
+        // worst-case reserve, but a provider can report MORE than the
+        // projection (e.g. a huge completion). If actuals already put
+        // the session over its ceiling/session cap, stop now — and
+        // commit the usage so the next turn's pre-flight sees it.
+        commitSessionUsage();
+        {
+          const tripped = postCallCapKind({
+            sessionPriorTokens,
+            turnTokens: usageTotalTokens(totalUsage),
+            ceilingTokens,
+            sessionCapTokens,
+          });
+          if (tripped) {
+            const limit = tripped === 'session-cap' ? sessionCapTokens : ceilingTokens;
+            const msg = formatCeilingMessage({
+              capKind: tripped,
+              projectedSessionTokens: sessionPriorTokens + usageTotalTokens(totalUsage),
+              limitTokens: limit,
+              sessionPriorTokens,
+              turnTokens: usageTotalTokens(totalUsage),
+            });
+            this.audit({
+              type: tripped === 'safety-ceiling' ? 'turn.safety_ceiling' : 'turn.session_cap',
+              sessionId,
+              botId: ctx.botId,
+              detail: { sessionTokens: sessionPriorTokens + usageTotalTokens(totalUsage), limitTokens: limit, postCall: true },
+            });
+            recordTurnFailure('spend_cap_exceeded', msg, { capKind: tripped, postCall: true });
+            turnOutcome = mapTurnOutcome({ errored: true });
+            turnError = msg;
+            await emit({ type: 'spend_cap_reached', message: msg, capKind: tripped });
             await emit({ type: 'error', message: msg });
             this.finishTelemetryRun(telRunId, 'interrupted', totalUsage, providerId, model, telIterations);
             return totalUsage;
@@ -4431,6 +4606,14 @@ ${revised}` });
       this.finishTelemetryRun(telRunId, 'error', totalUsage, providerId, model, telIterations);
       throw err;
     } finally {
+      // H2: commit whatever usage this turn accumulated (idempotent
+      // delta) so the session ceiling ledger is complete on every
+      // exit path — success, cap stop, error, or abort.
+      try {
+        commitSessionUsage();
+      } catch {
+        // Session accounting must never break turn teardown.
+      }
       // Live step line (W8a): the turn is over on every path — clear
       // its "Now" state so busy indicators never go stale.
       this.turnStates.finish(sessionId);

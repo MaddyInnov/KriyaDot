@@ -28,6 +28,10 @@ function rig(thresholdCents?: number) {
 describe('threshold gate at the spend-cap gate (#72)', () => {
   it('allows spend below the threshold and stops at the crossing with a pending decision', async () => {
     const { costTracker, store, gate } = rig(1000);
+    // H2: a default daily cap (1000c) now applies when no cap is
+    // configured — set an explicit high cap so THIS test exercises the
+    // threshold gate in isolation, not the daily-cap layer.
+    store.setCap('global', undefined, 'day', 1_000_000);
     const spend = makeSpendCapGate('bot-t', costTracker, store, { thresholdGate: gate });
     // Ledger already holds 900c for the bot; a 50c call stays under 1000c.
     costTracker.record({ feature: 'chat', step: 'turn', inputTokens: 0, outputTokens: 0, costCents: 900, botId: 'bot-t' });
@@ -48,6 +52,13 @@ describe('threshold gate at the spend-cap gate (#72)', () => {
 
   it('without a threshold gate the behaviour is the plain hard-cap gate', async () => {
     const { costTracker, store } = rig();
+    // H2: with NO cap configured the default daily cap (1000c) now
+    // blocks a 5000c call — the old "no caps = unlimited" premise is
+    // exactly what H2 removed (covered in spend-caps-default-daily).
+    const spendDefault = makeSpendCapGate('bot-t', costTracker, store);
+    expect((await spendDefault(5000)).allowed).toBe(false);
+    // With an explicit cap above the call, the plain gate allows it.
+    store.setCap('global', undefined, 'day', 10_000);
     const spend = makeSpendCapGate('bot-t', costTracker, store);
     const res = await spend(5000);
     expect(res.allowed).toBe(true);

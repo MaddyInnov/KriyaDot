@@ -323,7 +323,25 @@ export function registerBillingRoutes(router: Router, deps: BillingDeps): void {
         caps: config,
         spentLookup: (since, until, botId) => costTracker.spentCents({ since, until, botId }),
       });
-      res.json({ config, statuses });
+      // H2: the EFFECTIVE caps (incl. the enforced default daily cap)
+      // alongside the raw user config, so the Usage & costs surface
+      // shows the numbers that actually enforce.
+      const effective = spendCaps.getEffectiveConfig();
+      const effectiveStatuses = spendCapStatuses({
+        caps: effective.caps,
+        spentLookup: (since, until, botId) => costTracker.spentCents({ since, until, botId }),
+        globalDailyIsDefault: effective.globalDailyIsDefault,
+      });
+      res.json({
+        config,
+        statuses,
+        effectiveConfig: effective.caps,
+        effectiveStatuses,
+        defaults: {
+          globalDailyCapCents: effective.defaultDailyCapCents,
+          globalDailyIsDefault: effective.globalDailyIsDefault,
+        },
+      });
     } catch (err) {
       res.status(500).json({ error: errMessage(err, 'failed to read spend caps') });
     }
@@ -362,12 +380,23 @@ export function registerBillingRoutes(router: Router, deps: BillingDeps): void {
       }
       spendCaps.setCap(scope, scope === 'bot' ? (body.botId as string) : undefined, period, capCents);
       const config = spendCaps.getConfig();
+      const effective = spendCaps.getEffectiveConfig();
       res.json({
         config,
         statuses: spendCapStatuses({
           caps: config,
           spentLookup: (since, until, botId) => costTracker.spentCents({ since, until, botId }),
         }),
+        effectiveConfig: effective.caps,
+        effectiveStatuses: spendCapStatuses({
+          caps: effective.caps,
+          spentLookup: (since, until, botId) => costTracker.spentCents({ since, until, botId }),
+          globalDailyIsDefault: effective.globalDailyIsDefault,
+        }),
+        defaults: {
+          globalDailyCapCents: effective.defaultDailyCapCents,
+          globalDailyIsDefault: effective.globalDailyIsDefault,
+        },
       });
     } catch (err) {
       res.status(400).json({ error: errMessage(err, 'invalid spend cap') });

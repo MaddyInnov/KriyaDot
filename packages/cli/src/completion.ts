@@ -103,6 +103,8 @@ export const COMPLETION_FLAGS: readonly string[] = [
   '--continue',
   '--schema',
   '--inject',
+  '--fix',
+  '--dry-run',
   '--force',
   '--poll-ms',
   '-c',

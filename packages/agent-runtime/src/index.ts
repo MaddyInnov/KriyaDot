@@ -32,6 +32,7 @@ export * from './local-llm.js';
 export * from './usage.js';
 export * from './reviewer.js';
 export * from './runtime.js';
+export * from './safety-ceiling.js';
 export * from './sessions.js';
 export * from './skills.js';
 export * from './sqlite.js';

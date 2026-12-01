@@ -4676,7 +4676,8 @@ async function boot(): Promise<void> {
   // Doctor (A14): one-shot operations health report — the same checks
   // the `kriyadot doctor` CLI verb renders, over B3's snapshot seam,
   // A8/A2 bridge identity, provider presence, PC grants, sandbox and
-  // resource-guard state. Read-only: doctor reports, never fixes.
+  // resource-guard state. Diagnosis is read-only; repairs happen only
+  // through the router's explicit POST /api/doctor/fix (H9, CLI --fix).
   app.use(
     '/api/doctor',
     createDoctorRouter({
