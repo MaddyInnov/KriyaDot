@@ -1206,7 +1206,30 @@ async function boot(): Promise<void> {
   })) {
     if (!toolRegistry.has(tool.name)) toolRegistry.set(tool.name, tool);
   }
-  registerMuseModuleTools(toolRegistry, { dataDir: config.dataDir });
+  // Browser actuation (2026-12-07): the composed BR-13/9/11/7 action
+  // gate is built with the browser suite near the end of boot; the
+  // muse-module browser tools get this lazy hook so every staged action
+  // is checked against the gate (hold → captcha → checkout lease →
+  // permissions → file grant) before it can execute. Until the suite
+  // mounts, the hook answers 'ask' (the module's own approval decides).
+  const browserGateHolder: { gate?: import('./browser-action-gate.js').BrowserActionGate } = {};
+  registerMuseModuleTools(toolRegistry, {
+    dataDir: config.dataDir,
+    browserGate: (input) => {
+      const gate = browserGateHolder.gate;
+      if (!gate) {
+        return { decision: 'ask', reason: 'browser gate not wired yet — module approval decides' };
+      }
+      const result = gate.check({
+        profileId: input.profileId,
+        action: input.kind,
+        url: input.url,
+        file: input.file,
+      });
+      if (result.decision === 'allow') return { decision: 'allow' };
+      return { decision: result.decision, reason: result.reason };
+    },
+  });
 
   // 3. Agent runtime + workflows.
   const { CheckpointStore } = await import('./checkpoints.js');
@@ -5784,6 +5807,9 @@ async function boot(): Promise<void> {
   void browserSuite;
   // PUR-6: purchase takeover routes resolve the BR-9 manager lazily.
   browserTakeoverHolder.manager = browserSuite.takeover;
+  // Browser actuation (2026-12-07): hand the composed action gate to the
+  // bot browser tools (lazy holder filled at tool-registration time).
+  browserGateHolder.gate = browserSuite.gate;
   app.use('/api/browser', browserSuite.router);
   // Workspace trash (FL-13): purge entries past the 30-day retention daily.
   {

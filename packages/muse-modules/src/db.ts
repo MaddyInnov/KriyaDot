@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS mm_browser_approvals (
   id TEXT PRIMARY KEY,
   action TEXT NOT NULL,
   url TEXT,
+  payload_json TEXT,
   status TEXT NOT NULL,
   result_json TEXT,
   created_at INTEGER NOT NULL,

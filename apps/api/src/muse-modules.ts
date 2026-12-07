@@ -89,6 +89,7 @@ import {
   MockSearchTool,
   runDeepResearch,
   BrowserAutomation,
+  LazyBrowserDriver,
   selectBrowserDriver,
   IdeaStore,
   ShoppingStore,
@@ -159,10 +160,15 @@ export function registerMuseModuleRoutes(router: Router, deps: RouteDeps): void 
   const threads = new ThreadStore(mdb);
   const research = new ResearchStore(mdb);
   const searchTool = new MockSearchTool();
-  // Real foreground browser only when BROWSER_REAL=1; otherwise the mock.
-  // The request → approve → execute pipeline is unchanged — approval is
-  // still required before anything runs, regardless of driver.
-  const browser = new BrowserAutomation(mdb, selectBrowserDriver());
+  // Real foreground browser by default (browser actuation build,
+  // 2026-12-07): selection is LAZY so constructing these routes never
+  // throws on an install without Chromium — the first execute() refuses
+  // loudly with install instructions instead, and staging/deciding
+  // approval rows (driver-agnostic) always works. The request → approve →
+  // execute pipeline is unchanged. Note: execute through THIS route runs
+  // on an ephemeral driver; bot-tool executions run in the bot's
+  // persistent profile via BrowserSessionManager (same approval rows).
+  const browser = new BrowserAutomation(mdb, new LazyBrowserDriver(() => selectBrowserDriver()));
   const ideas = new IdeaStore(mdb);
   const shopping = new ShoppingStore(mdb);
   const places = new MockPlaceSearch();

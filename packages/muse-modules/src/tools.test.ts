@@ -22,6 +22,22 @@ describe('registerMuseModuleTools', () => {
     expect(() => registerMuseModuleTools(registry, { dataDir })).toThrow(/collision/);
   });
 
+  it('registers the dedicated real-browser tools', () => {
+    registerMuseModuleTools(registry, { dataDir });
+    for (const name of [
+      'browser_navigate',
+      'browser_click',
+      'browser_fill',
+      'browser_press',
+      'browser_select',
+      'browser_upload',
+      'browser_extract',
+      'browser_screenshot',
+    ]) {
+      expect(registry.has(name), name).toBe(true);
+    }
+  });
+
   it('research_deep returns a cited report with untrusted markers', async () => {
     registerMuseModuleTools(registry, { dataDir });
     const tool = registry.get('research_deep')!;
@@ -48,6 +64,74 @@ describe('registerMuseModuleTools', () => {
     await expect(tool.handler({ action: 'navigate', approvalId: staged.approvalId }, ctx)).rejects.toThrow(
       /requires human approval/,
     );
+  });
+
+  it('browser tools share one session per bot and refuse when the host gate denies', async () => {
+    const { BrowserSessionManager } = await import('./browser/session.js');
+    const { MockBrowserDriver } = await import('./browser/index.js');
+    const sessions = new BrowserSessionManager({
+      dataDir,
+      driverFactory: () => new MockBrowserDriver(),
+    });
+    registerMuseModuleTools(registry, {
+      dataDir,
+      browserSessions: sessions,
+      browserGate: ({ kind }) =>
+        kind === 'upload'
+          ? { decision: 'deny', reason: 'no grant (test)' }
+          : { decision: 'ask', reason: 'test ask' },
+    });
+    const ctx = { sessionId: 's', botId: 'bot-9' };
+    const fill = registry.get('browser_fill')!;
+    const staged = (await fill.handler({ selector: '#name', text: 'Ada' }, ctx)) as {
+      approvalRequired: boolean;
+      approvalId: string;
+    };
+    expect(staged.approvalRequired).toBe(true);
+    // The human decision arrives through the approvals route in production
+    // (apps/api muse-modules router → BrowserAutomation.decide over the
+    // same DB); here it is applied through the session's automation, which
+    // shares those rows.
+    sessions.automationFor('bot-9').decide(staged.approvalId, 'approved');
+    const done = (await fill.handler({ selector: '#name', text: 'Ada', approvalId: staged.approvalId }, ctx)) as {
+      approvalRequired: boolean;
+      result: { ok: boolean };
+    };
+    expect(done.approvalRequired).toBe(false);
+    expect(done.result.ok).toBe(true);
+
+    const upload = registry.get('browser_upload')!;
+    const refused = (await upload.handler(
+      { selector: '#f', filePath: '/tmp/x.bin', grantToken: 'tok' },
+      ctx,
+    )) as { refused: boolean; reason: string };
+    expect(refused.refused).toBe(true);
+    expect(refused.reason).toContain('no grant');
+    await sessions.closeAll();
+  });
+
+  it('a standing gate allow executes a browser action in one call', async () => {
+    const { BrowserSessionManager } = await import('./browser/session.js');
+    const { MockBrowserDriver } = await import('./browser/index.js');
+    const sessions = new BrowserSessionManager({
+      dataDir,
+      driverFactory: () => new MockBrowserDriver(),
+    });
+    registerMuseModuleTools(registry, {
+      dataDir,
+      browserSessions: sessions,
+      browserGate: () => ({ decision: 'allow' }),
+    });
+    const nav = registry.get('browser_navigate')!;
+    const out = (await nav.handler({ url: 'https://example.com' }, { sessionId: 's', botId: 'bot-1' })) as {
+      approvalRequired: boolean;
+      executedVia?: string;
+      result: { url: string };
+    };
+    expect(out.approvalRequired).toBe(false);
+    expect(out.executedVia).toBe('standing-gate-allow');
+    expect(out.result.url).toBe('https://example.com');
+    await sessions.closeAll();
   });
 
   it('tagUntrusted wraps content with markers', () => {

@@ -4,6 +4,7 @@
     "@mvp/governance": "*",
     "e2b": "^2.53.1",
     "gray-matter": "^4.0.3",
+    "playwright": "1.63.0",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {

@@ -31,6 +31,13 @@ jobs:
           cache: npm
 
       - run: npm ci
+      # Browser actuation e2e (muse-modules src/browser/e2e.test.ts)
+      # drives a REAL headless Chromium against a local fixture site.
+      # It fails loudly in CI when the browser is missing, so install it
+      # (bounded: chromium only, ~190 MB) before building/testing.
+      - name: Install Chromium for browser-actuation e2e
+        working-directory: packages/muse-modules
+        run: npx playwright install --with-deps chromium
       # Build before test: the api workspace imports @mvp/*/dist/*,
       # so compiled output must exist before vitest runs.
       - run: npm run build

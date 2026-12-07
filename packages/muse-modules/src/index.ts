@@ -31,6 +31,7 @@ export * from './threads/index.js';
 export * from './research/index.js';
 export * from './browser/index.js';
 export * from './browser/real.js';
+export * from './browser/session.js';
 export * from './ideas/index.js';
 export * from './ideas/curation.js';
 export * from './ideas/runs.js';

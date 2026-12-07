@@ -17,13 +17,17 @@
 // require-approval) before the handler runs — the approval gate is
 // orthogonal to which OS layer is active.
 //
-// The `playwright` package is OPTIONAL and lazy-loaded on first use, so
-// merely importing this module (or enabling the env var without the package
-// installed) never crashes the process at startup. The first real action
-// throws a clear install error instead.
+// The `playwright` package is lazy-loaded on first use, so merely
+// importing this module never crashes the process at startup. Since the
+// browser-actuation build (2026-12-07) playwright is a DECLARED
+// dependency of this package and of @mvp/muse-modules — one pinned
+// version (1.63.0), hoisted to a single shared copy, one shared browser
+// cache. This layer and the bot browser driver (muse-modules
+// browser/real.ts) share that provisioning, but deliberately keep
+// separate drivers: this one speaks OS-window semantics (coordinates,
+// window screenshots), the bot driver speaks page semantics (selectors,
+// form fills). Only the browser BINARY still needs provisioning:
 //
-// Install (on the machine running the API server):
-//   npm install playwright
 //   npx playwright install chromium        # downloads the browser build
 //
 // Env:
