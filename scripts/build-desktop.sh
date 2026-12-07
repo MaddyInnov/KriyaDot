@@ -31,11 +31,16 @@ npm run build --prefix "$ROOT"
 
 echo "==> 2/4 compiling API sidecar for Linux (x86_64)"
 mkdir -p "$BIN"
+# playwright stays external (see build-server-binary.sh): the sidecar
+# resolves it at runtime from an install beside it, or refuses browser
+# actions loudly — Bun cannot bundle playwright-core (chromium-bidi).
 bun build --compile --target=bun-linux-x64 "$API_ENTRY" \
+  --external playwright --external playwright-core \
   --outfile "$BIN/mvp-api-x86_64-unknown-linux-gnu"
 
 echo "==> 3/4 compiling API sidecar for Windows (x86_64)"
 bun build --compile --target=bun-windows-x64 "$API_ENTRY" \
+  --external playwright --external playwright-core \
   --outfile "$BIN/mvp-api-x86_64-pc-windows-msvc.exe"
 
 echo "==> 4/4 building Tauri desktop app (requires Rust toolchain)"

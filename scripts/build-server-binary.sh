@@ -24,7 +24,17 @@ npm run build --prefix "$ROOT"
 
 echo "==> compiling single binary for $TARGET"
 mkdir -p "$ROOT/dist"
-bun build --compile --target="$TARGET" "$ROOT/apps/api/src/index.ts" --outfile "$OUT"
+# playwright is EXTERNAL to the compiled binary (browser actuation,
+# 2026-12-07): Bun's bundler cannot resolve playwright-core's
+# chromium-bidi internals, and a compiled binary could not spawn
+# Playwright's driver from its virtual FS anyway. The browser driver
+# lazy-requires playwright at runtime: an install that places a real
+# playwright + Chromium next to the binary gets real browsing; a lone
+# binary refuses browser actions LOUDLY with provisioning instructions
+# (probePlaywright / selectBrowserDriver) — never a silent mock.
+bun build --compile --target="$TARGET" "$ROOT/apps/api/src/index.ts" \
+  --external playwright --external playwright-core \
+  --outfile "$OUT"
 
 echo "DONE: $OUT"
 echo "Run:  PORT=4000 GROQ_API_KEY=... ./$(basename "$OUT")"

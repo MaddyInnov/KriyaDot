@@ -98,9 +98,10 @@ function loadPlaywright(): { chromium: PlaywrightChromium } {
     return require('playwright') as { chromium: PlaywrightChromium };
   } catch (err) {
     throw new Error(
-      'The "playwright" package is not installed. Browser actuation needs it: ' +
+      'The "playwright" package could not be loaded from this install. Browser actuation needs it: ' +
         'run `npm install` in the KriyaDot workspace, then `npx playwright install chromium` ' +
-        'to fetch the browser build. ' +
+        'to fetch the browser build. For the standalone binary/sidecar (which keeps playwright ' +
+        'external), place a playwright install in a node_modules directory next to the binary. ' +
         `Original error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
